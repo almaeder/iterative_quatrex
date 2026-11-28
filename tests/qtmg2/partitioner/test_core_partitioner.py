@@ -16,16 +16,16 @@ from quatrex.device import create_device
 
 def _expand_lattice(device, config) -> np.ndarray:
     """Return the lattice vectors spanning the region to be partitioned."""
-    lattice = np.array(device.lattice_vectors)
+    lattice_vectors = np.array(device.lattice_vectors)
 
     if config.device.construct_from_unit_cell:
         transport_ind = "abc".index(config.device.transport_direction)
-        lattice[:, transport_ind] *= (
+        lattice_vectors[:, transport_ind] *= (
             config.device.num_transport_cells
             * config.device.neighbor_cell_cutoff[transport_ind]
         )
 
-    return lattice
+    return lattice_vectors
 
 
 @pytest.mark.mpi_skip()
@@ -49,11 +49,11 @@ def test_partition_orbitals(
     setup_context(config)
     device = create_device(config)
 
-    coords = device.orbital_coordinates
-    lattice = _expand_lattice(device, config)
-    partition = partition_orbitals(coords, lattice, partitions)
+    orbital_coordinates = device.orbital_coordinates
+    lattice_vectors = _expand_lattice(device, config)
+    partition = partition_orbitals(orbital_coordinates, lattice_vectors, partitions)
 
-    n_orbitals = coords.shape[0]
+    n_orbitals = orbital_coordinates.shape[0]
     n_domains = int(np.prod(partitions))
 
     # 1. Structure and metadata.
@@ -81,10 +81,12 @@ def test_partition_orbitals(
     )
 
     # 3. Origin shift, spatial binning, and grid_index round-trip.
-    lattice = xp.asarray(lattice)
+    lattice_vectors = xp.asarray(lattice_vectors)
     grid = xp.asarray(partitions)
 
-    rel_fractional = (coords - partition.origin) @ xp.linalg.inv(lattice)
+    rel_fractional = (orbital_coordinates - partition.origin) @ xp.linalg.inv(
+        lattice_vectors
+    )
     assert xp.all(rel_fractional >= -1e-12)
 
     expected_cell = xp.clip(
