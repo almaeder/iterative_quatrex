@@ -2,6 +2,7 @@
 
 """Tests for the core partitioning step of the qtmg package."""
 
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -51,7 +52,22 @@ def test_partition_orbitals(
 
     orbital_coordinates = device.orbital_coordinates
     lattice_vectors = _expand_lattice(device, config)
-    partition = partition_orbitals(orbital_coordinates, lattice_vectors, partitions)
+
+    # Extract periodicity form the `structure.xyz` file
+    # in the input directiony
+    input_structure_file = config.input_dir / "structure.xyz"
+    with open(input_structure_file, "r", encoding="utf-8") as f:
+        _ = f.readline()  # Skip atom count
+        header = f.readline().strip()
+    pbc_match = re.search(r'pbc="([^"]+)"', header)
+    pbc = [val.upper() in ("T", "TRUE", "1") for val in pbc_match.group(1).split()]
+
+    partition = partition_orbitals(
+        orbital_coordinates,
+        lattice_vectors,
+        partitions,
+        periodic=tuple(pbc),
+    )
 
     n_orbitals = orbital_coordinates.shape[0]
     n_domains = int(np.prod(partitions))

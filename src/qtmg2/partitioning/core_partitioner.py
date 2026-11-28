@@ -7,6 +7,8 @@ extended xyz file), anchored at the minimal orbital coordinates. It is
 divided into ``px * py * pz`` equally sized cells in *fractional*
 coordinates, so skewed cells work the same way as orthorhombic ones.
 
+On periodic axes, orbitals are wrapped back into the cell.
+
 """
 
 from dataclasses import dataclass
@@ -24,6 +26,8 @@ class Partition:
     ----------
     partitions : tuple[int, int, int]
         Number of domains along each lattice vector.
+    periodic : tuple[bool, bool, bool]
+        Whether the device is periodic along each lattice vector.
     origin : NDArray
         Corner of the partitioned cell (minimal orbital coordinates).
     owner : NDArray
@@ -35,6 +39,7 @@ class Partition:
     """
 
     partitions: tuple
+    periodic: tuple
     origin: NDArray
     owner: NDArray
     core_indices: list
@@ -48,10 +53,50 @@ class Partition:
         return tuple(int(i) for i in np.unravel_index(domain_id, self.partitions))
 
 
+def fractional_coordinates(
+    orbital_coordinates: NDArray,
+    lattice_vectors: NDArray,
+    origin: NDArray,
+    periodic: tuple[bool, bool, bool],
+) -> NDArray:
+    """Converts Cartesian coordinates to fractional cell coordinates.
+
+    Along periodic axes, the coordinates are wrapped into [0, 1).
+
+    Parameters
+    ----------
+    orbital_coordinates : NDArray
+        Cartesian orbital positions with shape: (n_orbitals, 3)
+    lattice_vectors : NDArray
+        Lattice vectors (shape: (3, 3)) of the device cell, one per row.
+    origin : NDArray
+        Corner of the cell, shape: (3,)
+    periodic : tuple[bool, bool, bool]
+        Whether the device is periodic along each lattice vector.
+
+    Returns
+    -------
+    NDArray
+        Fractional coordinates with shape: (n_orbitals, 3)
+
+    """
+    inverse = np.linalg.inv(np.asarray(lattice_vectors))
+    # Cartesian -> fractional: coords - origin = fractional @ lattice.
+    fractional = (orbital_coordinates - origin) @ xp.asarray(inverse)
+
+    for axis in range(3):
+        if periodic[axis]:
+            wrapped = fractional[:, axis] % 1.0
+            # Tiny negative values wrap to exactly 1 because of round-off.
+            fractional[:, axis] = xp.where(wrapped >= 1.0, 0.0, wrapped)
+    return fractional
+
+
 def partition_orbitals(
     orbital_coordinates: NDArray,
     lattice_vectors: NDArray,
     partitions: tuple[int, int, int],
+    periodic: tuple[bool, bool, bool] = (False, False, False),
     tol: float = 1e-9,
 ) -> Partition:
     """Assign every orbital to one box of a regular 3D grid.
@@ -64,9 +109,12 @@ def partition_orbitals(
         Lattice vectors (shape: (3, 3)) of the device cell, one per row.
     partitions : tuple[int, int, int]
         Number of domains along each lattice vector.
+    periodic : tuple[bool, bool, bool], optional
+        Whether the device is periodic along each lattice vector. The
+        orbitals are wrapped into the cell along periodic axes.
     tol : float, optional
         Tolerance (in fractional coordinates) for orbitals lying on the
-        cell faces.
+        faces of the cell along non-periodic axes.
 
     Returns
     -------
@@ -76,6 +124,10 @@ def partition_orbitals(
     partitions = tuple(int(p) for p in partitions)
     if len(partitions) != 3 or min(partitions) < 1:
         raise ValueError("partitions must be 3 positive integers.")
+
+    periodic = tuple(bool(p) for p in periodic)
+    if len(periodic) != 3:
+        raise ValueError("periodic must be 3 booleans.")
 
     coords = xp.asarray(orbital_coordinates)
     if coords.ndim != 2 or coords.shape[1] != 3:
@@ -89,11 +141,15 @@ def partition_orbitals(
 
     # The cell starts at the minimal coordinates (arbitrary global shift).
     origin = coords.min(axis=0)
+    fractional = fractional_coordinates(coords, lattice, origin, periodic)
 
-    # Cartesian -> fractional: coords - origin = fractional @ lattice.
-    fractional = (coords - origin) @ xp.asarray(np.linalg.inv(lattice))
-    if fractional.min() < -tol or fractional.max() > 1 + tol:
-        raise ValueError("Orbitals lie outside the cell spanned by lattice_vectors.")
+    for axis in range(3):
+        if not periodic[axis] and (
+            fractional[:, axis].min() < -tol or fractional[:, axis].max() > 1 + tol
+        ):
+            raise ValueError(
+                f"Orbitals lie outside the cell along non-periodic axis {axis}."
+            )
 
     # Cell index along each lattice vector. The clip only affects
     # orbitals on the closed upper faces (fractional coordinate of 1).
@@ -111,4 +167,4 @@ def partition_orbitals(
     boundaries = xp.cumsum(counts)[:-1]
     core_indices = xp.split(order, [int(b) for b in boundaries])
 
-    return Partition(partitions, origin, owner, core_indices)
+    return Partition(partitions, periodic, origin, owner, core_indices)
