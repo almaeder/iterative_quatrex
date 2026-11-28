@@ -163,7 +163,7 @@ def _partition_of_unity(
     """Builds a partition of unity from normalized linear ramps.
 
     The ramp of a domain is 1 in the core and decreases linearly to 0 at
-    the largest distance reached by the domain. The ramps of all domains
+    the largest distance reached by any domain. The ramps of all domains
     are then normalized orbital by orbital so that they sum to 1.
 
     Parameters
@@ -181,10 +181,11 @@ def _partition_of_unity(
         The weights of every orbital in the extended domains.
 
     """
-    ramps = []
-    for distance in distances:
-        reach = float(distance.max()) if distance.size else 0.0
-        ramps.append(1 - distance / reach if reach > 0 else xp.ones_like(distance))
+    reach = max((float(d.max()) for d in distances if d.size), default=0.0)
+    ramps = [
+        1 - distance / reach if reach > 0 else xp.ones_like(distance)
+        for distance in distances
+    ]
 
     # Every orbital is in its own core, where the ramp is 1: total >= 1.
     total = xp.zeros(n_orbitals)
