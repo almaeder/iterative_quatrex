@@ -23,6 +23,16 @@ PARTITIONS = [
     (2, 2, 2),
 ]
 
+OVERLAP_DISTANCES = [
+    10.0,
+    15.0,
+]
+
+OVERLAP_HOPS = [
+    1,
+    2,
+]
+
 
 @pytest.fixture(params=EXAMPLES, scope="function")
 def example(request: pytest.FixtureRequest) -> tuple[Path, bool]:
@@ -31,6 +41,16 @@ def example(request: pytest.FixtureRequest) -> tuple[Path, bool]:
 
 @pytest.fixture(params=PARTITIONS)
 def partitions(request: pytest.FixtureRequest) -> tuple[int, int, int]:
+    return request.param
+
+
+@pytest.fixture(params=OVERLAP_DISTANCES)
+def overlap_distance(request: pytest.FixtureRequest) -> float:
+    return request.param
+
+
+@pytest.fixture(params=OVERLAP_HOPS)
+def overlap_hops(request: pytest.FixtureRequest) -> int:
     return request.param
 
 
