@@ -315,6 +315,16 @@ def test_graph_periodicity_warnings():
     )
     assert "periodic-missing" in _codes(rep_miss.warnings)
 
+    # 3. Unpartitioned axis (partitions[axis] == 1): no periodic warning even with > 0.5 jump.
+    _, lattice_1d, part_1d, _, _ = _chain_setup(
+        n=6, partitions=(1, 1, 1), periodic=False
+    )
+    op_1d = add_overlap(part_1d, coords_np, lattice_1d, overlap_hops=1, graph=per_graph)
+    rep_1d = verify_partition(
+        op_1d, coords_np, lattice_1d, graph=per_graph, emit_warnings=False
+    )
+    assert "periodic-missing" not in _codes(rep_1d.warnings)
+
 
 def test_graph_non_adjacent_and_dropped_couplings():
     """Detect non-adjacent domain couplings and couplings leaving the overlap."""

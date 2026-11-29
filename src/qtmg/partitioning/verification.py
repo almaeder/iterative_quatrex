@@ -325,6 +325,8 @@ def _check_graph(
                 jumps[axis] = bool((jump > 0.5).any())
 
     for axis in range(3):
+        if partition.partitions[axis] == 1:
+            continue
         if partition.periodic[axis] and not jumps[axis]:
             report.warn(
                 "periodic-no-coupling",
