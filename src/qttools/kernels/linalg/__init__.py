@@ -3,6 +3,7 @@
 """Includes our linear algebra bindings."""
 
 from qttools.kernels.linalg.eig import eig
+from qttools.kernels.linalg.eigh import eigh
 from qttools.kernels.linalg.eigvalsh import eigvalsh
 from qttools.kernels.linalg.inv import inv
 from qttools.kernels.linalg.kron import kron_matmul
@@ -11,9 +12,10 @@ from qttools.kernels.linalg.svd import svd
 
 __all__ = [
     "eig",
-    "inv",
-    "svd",
+    "eigh",
     "eigvalsh",
-    "qr",
+    "inv",
     "kron_matmul",
+    "qr",
+    "svd",
 ]
