@@ -1,6 +1,7 @@
 # Copyright (c) 2024-2026 ETH Zurich and the authors of the qttools package.
 
 import numpy as np
+import pytest
 import scipy
 
 from qttools import xp
@@ -178,3 +179,11 @@ def test_eigh_generalized_batched(
         np.broadcast_to(np.eye(n), (*batch_shape, n, n)),
         atol=1e-10,
     )
+
+
+def test_eigh_generalized_non_spd_raises():
+    """Generalized eigh raises LinAlgError on non-SPD B on both CPU and GPU."""
+    a = xp.eye(4, dtype=xp.complex128)
+    b = xp.diag(xp.asarray([1.0, 1.0, 1.0, -0.1], dtype=xp.complex128))
+    with pytest.raises(xp.linalg.LinAlgError):
+        linalg.eigh(a, B=b)

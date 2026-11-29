@@ -342,6 +342,90 @@ class DenseHermitianEigenSolver(LocalEigenSolver):
         return vals, vecs
 
 
+class DenseGeneralEigenSolver(LocalEigenSolver):
+    """Dense general (non-Hermitian / indefinite) eigensolver using ``qttools.kernels.linalg.eig``.
+
+    Solves :math:`A v = \\lambda B v` (by forming :math:`B^{-1} A` via
+    ``xp.linalg.solve``) or :math:`A v = \\lambda v` (when ``rhs is None``)
+    without requiring :math:`B` to be strictly positive definite or
+    :math:`A` to be Hermitian. Suitable for numerically indefinite DFT
+    overlap matrices or non-Hermitian operators (e.g., with CAP).
+
+    Parameters
+    ----------
+    compute_module : str, optional
+        Backend for ``qttools.kernels.linalg.eig`` (``"numpy"``,
+        ``"cupy"``, or ``"nvmath"``). If ``None``, selects ``"cupy"``
+        when running on GPU with ``cupy.linalg.eig`` available, and
+        ``"numpy"`` otherwise.
+    selector : ModeSelector, Callable, or None, optional
+        Optional coarse-grained mode selector applied immediately after
+        each local ``eig`` call. When provided, only the selected
+        eigenpairs are retained as compact contiguous copies and the
+        full ``(n_k, n_k)`` eigenvector matrix is freed immediately.
+
+    """
+
+    def __init__(
+        self,
+        compute_module: str | None = None,
+        *,
+        selector: "ModeSelector | Callable | None" = None,
+    ) -> None:
+        _validate_selector(selector)
+        if compute_module is not None and compute_module not in (
+            "numpy",
+            "cupy",
+            "nvmath",
+        ):
+            raise ValueError(
+                "compute_module must be 'numpy', 'cupy', 'nvmath', or None, "
+                f"got '{compute_module}'."
+            )
+        self.compute_module = compute_module
+        self.selector = selector
+
+    def _resolve_compute_module(self) -> str:
+        if self.compute_module is not None:
+            return self.compute_module
+        if xp.__name__ == "cupy" and hasattr(xp.linalg, "eig"):
+            return "cupy"
+        return "numpy"
+
+    def solve(
+        self,
+        lhs: sparse.spmatrix,
+        rhs: sparse.spmatrix | None = None,
+    ) -> tuple[NDArray, NDArray]:
+        """Solves the dense general (generalized) eigenvalue problem."""
+        lhs_dense = lhs.toarray()
+        if rhs is None:
+            a_eff = lhs_dense
+            del lhs_dense
+        else:
+            rhs_dense = rhs.toarray()
+            a_eff = xp.linalg.solve(rhs_dense, lhs_dense)
+            del lhs_dense, rhs_dense
+
+        compute_module = self._resolve_compute_module()
+        # _eig_numpy (numba) and _eig_nvmath require complex input arrays;
+        # cupy.linalg.eig handles real float64 natively and returns complex128.
+        if compute_module in ("numpy", "nvmath") and not xp.iscomplexobj(a_eff):
+            a_eff = a_eff.astype(xp.complex128, copy=False)
+
+        vals, vecs = linalg.eig(
+            a_eff,
+            compute_module=compute_module,
+            output_module=xp.__name__,
+        )
+        del a_eff
+
+        if self.selector is not None:
+            vals, vecs = _filter_eigenpairs(vals, vecs, self.selector)
+
+        return vals, vecs
+
+
 # ----------------------------------------------------------------------
 # Shared mode selectors
 # ----------------------------------------------------------------------

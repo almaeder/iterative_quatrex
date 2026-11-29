@@ -32,6 +32,10 @@ def _eigh_2d(
 
     b = b_box.pop()
     r = xp_eigh.linalg.cholesky(b)
+    if xp_eigh.__name__ == "cupy" and not bool(xp_eigh.all(xp_eigh.isfinite(r))):
+        raise xp_eigh.linalg.LinAlgError(
+            "Matrix B is not positive definite (Cholesky produced non-finite values)."
+        )
     if overwrite_b:
         del b
 
@@ -96,6 +100,10 @@ def _eigh(
 
     """
     r = xp_eigh.linalg.cholesky(B)
+    if xp_eigh.__name__ == "cupy" and not bool(xp_eigh.all(xp_eigh.isfinite(r))):
+        raise xp_eigh.linalg.LinAlgError(
+            "Matrix B is not positive definite (Cholesky produced non-finite values)."
+        )
 
     if xp_eigh.__name__ == "cupy":
         r_inv = linalg.inv(r)
