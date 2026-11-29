@@ -1,0 +1,212 @@
+# Copyright (c) 2024-2026 ETH Zurich and the authors of the qtmg package.
+
+"""Unit tests for the restarted Block GMRES solver."""
+
+import numpy as np
+import pytest
+
+from qtmg.gmres.gmres import BlockGMRES, gmres
+from qtmg.partitioning.core_partitioner import partition_orbitals
+from qtmg.partitioning.overlap_addition import add_overlap
+from qtmg.schwarz.schwarz import SchwarzPreconditioner
+from qttools import sparse, xp
+from qttools.wave_function_solver.superlu import SuperLU
+
+
+def _chain_system(
+    n: int = 24,
+    partitions: tuple[int, int, int] = (3, 1, 1),
+    overlap_hops: int = 2,
+    boundary_sigma: complex = -0.5j,
+):
+    """1D tight-binding chain with open-boundary self-energy at both ends."""
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, partitions)
+
+    diag = xp.full(n, 2.5 + 0.0j, dtype=xp.complex128)
+    diag[0] += boundary_sigma
+    diag[-1] += boundary_sigma
+    off = xp.full(n - 1, -1.0 + 0.0j, dtype=xp.complex128)
+    a = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+
+    op = add_overlap(partition, coords, lattice, overlap_hops=overlap_hops, graph=a)
+    return a, op
+
+
+@pytest.mark.parametrize("dtype", [xp.float64, xp.complex128])
+def test_1d_and_2d_unpreconditioned(dtype):
+    """BlockGMRES and gmres solve 1D and 2D systems accurately."""
+    n = 16
+    rng = np.random.default_rng(42)
+    diag = xp.full(n, 4.0, dtype=dtype)
+    off = xp.full(n - 1, -1.0, dtype=dtype)
+    a = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+
+    b_1d = xp.asarray(rng.standard_normal(n), dtype=dtype)
+    if xp.issubdtype(dtype, xp.complexfloating):
+        b_1d = b_1d + 1j * xp.asarray(rng.standard_normal(n), dtype=dtype)
+
+    x_1d, info_1d = gmres(a, b_1d, rtol=1e-10)
+    assert info_1d == 0
+    assert x_1d.shape == (n,)
+    xp.testing.assert_allclose(a @ x_1d, b_1d, atol=1e-9)
+
+    b_2d = xp.asarray(rng.standard_normal((n, 4)), dtype=dtype)
+    if xp.issubdtype(dtype, xp.complexfloating):
+        b_2d = b_2d + 1j * xp.asarray(rng.standard_normal((n, 4)), dtype=dtype)
+
+    solver = BlockGMRES(rtol=1e-10, restart=8)
+    x_2d, info_2d = solver.solve(a, b_2d)
+    assert info_2d == 0
+    assert x_2d.shape == (n, 4)
+    xp.testing.assert_allclose(a @ x_2d, b_2d, atol=1e-9)
+
+
+@pytest.mark.parametrize("precond_side", ["right", "left"])
+def test_preconditioning_sides_with_schwarz(precond_side: str):
+    """Both right and left preconditioning work with SchwarzPreconditioner."""
+    a, op = _chain_system(n=36, partitions=(4, 1, 1), overlap_hops=2)
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5)
+    precond.preprocess(a)
+
+    rng = np.random.default_rng(7)
+    b = xp.asarray(
+        rng.standard_normal((36, 3)) + 1j * rng.standard_normal((36, 3)),
+        dtype=xp.complex128,
+    )
+
+    x_unpre, info_unpre, hist_unpre, _ = gmres(
+        a, b, rtol=1e-10, restart=5, maxiter=50, debug=True
+    )
+    x_pre, info_pre, hist_pre, col_res_pre = gmres(
+        a,
+        b,
+        M=precond,
+        precond_side=precond_side,
+        rtol=1e-10,
+        restart=5,
+        maxiter=50,
+        debug=True,
+    )
+
+    assert info_unpre == 0 and info_pre == 0
+    xp.testing.assert_allclose(a @ x_pre, b, atol=1e-8)
+    xp.testing.assert_allclose(x_pre, x_unpre, atol=1e-8)
+    assert len(hist_pre) == 3
+    assert len(hist_pre[0]) < len(hist_unpre[0])
+    xp.testing.assert_allclose(
+        col_res_pre, xp.linalg.norm(b - a @ x_pre, axis=0), atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 2, 3])
+def test_rhs_chunking(chunk_size: int | None):
+    """Chunking over RHS columns produces the same solution as solving all at once."""
+    a, op = _chain_system(n=20, partitions=(2, 1, 1), overlap_hops=1)
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5)
+    precond.preprocess(a)
+
+    rng = np.random.default_rng(123)
+    b = xp.asarray(
+        rng.standard_normal((20, 5)) + 1j * rng.standard_normal((20, 5)),
+        dtype=xp.complex128,
+    )
+
+    x, info, hist, col_res = gmres(
+        a,
+        b,
+        M=precond,
+        rtol=1e-10,
+        restart=6,
+        chunk_size=chunk_size,
+        debug=True,
+    )
+
+    assert info == 0
+    assert x.shape == (20, 5)
+    assert len(hist) == 5
+    assert col_res.shape == (5,)
+    xp.testing.assert_allclose(a @ x, b, atol=1e-9)
+    assert bool(xp.all(col_res <= 1e-8))
+
+
+def test_rank_deficient_rhs_and_zero_rhs():
+    """Duplicate/zero RHS columns are handled cleanly without breakdown."""
+    a, _ = _chain_system(n=12, partitions=(2, 1, 1), overlap_hops=1)
+    b0 = xp.zeros((12, 2), dtype=xp.complex128)
+    x0, info0 = gmres(a, b0, rtol=1e-8, atol=1e-12)
+    assert info0 == 0
+    xp.testing.assert_allclose(x0, b0, atol=1e-12)
+
+    col = xp.arange(1, 13, dtype=xp.complex128)
+    b_dup = xp.stack([col, 2.0 * col, xp.zeros_like(col)], axis=1)
+    x_dup, info_dup = gmres(a, b_dup, rtol=1e-10)
+    assert info_dup == 0
+    xp.testing.assert_allclose(a @ x_dup, b_dup, atol=1e-9)
+
+
+def test_non_convergence_and_callbacks():
+    """Non-convergent solve returns positive info; callbacks are invoked."""
+    a, _ = _chain_system(n=30, partitions=(3, 1, 1), overlap_hops=1)
+    b = xp.ones((30, 2), dtype=xp.complex128)
+
+    norms = []
+    xs = []
+
+    x_nc, info_nc = gmres(
+        a,
+        b,
+        rtol=1e-14,
+        restart=2,
+        maxiter=2,
+        callback=norms.append,
+        callback_type="pr_norm",
+    )
+    assert info_nc == 2
+    assert len(norms) == 4
+    assert x_nc.shape == (30, 2)
+
+    gmres(
+        a,
+        b,
+        rtol=1e-14,
+        restart=2,
+        maxiter=1,
+        callback=xs.append,
+        callback_type="x",
+    )
+    assert len(xs) == 2
+    assert xs[0].shape == (30, 2)
+
+
+def test_callable_preconditioner_and_x0():
+    """Callable preconditioner and non-zero initial guess x0 work properly."""
+    n = 10
+    a = sparse.diags([xp.full(n, 5.0, dtype=xp.float64)], offsets=[0], format="csr")
+    b = xp.arange(1, n + 1, dtype=xp.float64)
+    x0 = b / 5.0 + 1e-3
+
+    x, info = gmres(a, b, x0=x0, M=lambda v: v / 5.0, rtol=1e-12)
+    assert info == 0
+    xp.testing.assert_allclose(a @ x, b, atol=1e-11)
+
+
+def test_invalid_arguments():
+    """Invalid parameters or incompatible shapes raise ValueError."""
+    a = sparse.eye(4, format="csr", dtype=xp.complex128)
+    b = xp.ones((4, 2), dtype=xp.complex128)
+
+    with pytest.raises(ValueError, match="precond_side"):
+        BlockGMRES(precond_side="both")
+    with pytest.raises(ValueError, match="restart"):
+        BlockGMRES(restart=0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        BlockGMRES(chunk_size=0)
+    with pytest.raises(ValueError, match="Incompatible shapes"):
+        BlockGMRES().solve(a, xp.ones((3, 2), dtype=xp.complex128))
+    with pytest.raises(ValueError, match="x0 shape"):
+        BlockGMRES().solve(a, b, x0=xp.ones((4, 1), dtype=xp.complex128))
+    with pytest.raises(ValueError, match="callback_type"):
+        BlockGMRES().solve(a, b, callback=lambda _: None, callback_type="invalid")
