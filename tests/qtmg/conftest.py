@@ -1,123 +1,206 @@
-"""Small synthetic transport inputs for the unit tests (generic input-set dicts, as read_inputs returns).
+# Copyright (c) 2024-2026 ETH Zurich and the authors of the quatrex package.
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
-strip(): cubic grid of sites (spacing 2 A), `no` orbitals per site, nearest-neighbour H and S.
-Transport blocks are 3 x-planes, so the lead cell has an interior plane (folded by FoldedLead).
-Blocks: [lead | device ... | lead]; lead blocks are copies of the pristine cell, device blocks carry
-random on-site disorder. complex_gauge=True applies D = diag(exp(i phi(y, z))) per orbital
-(H -> D H D^H, S -> D S D^H): complex Hermitian matrices with the same transmission.
-"""
 import numpy as np
-import scipy.sparse as sp
 import pytest
 
+from qtmg.partitioning.core_partitioner import Partition, partition_orbitals
+from qttools import NDArray, xp
+from quatrex.core.config import parse_config, setup_context
+from quatrex.device import create_device
 
-def gauge_phase(xyz, no):
-    """exp(i phi) per orbital; phi depends on (y, z) and the orbital only, so lead cells stay periodic."""
-    phi = np.repeat(1.3 * xyz[:, 1] + 0.7 * xyz[:, 2] ** 2, no) + np.tile(np.arange(no) * 0.5, len(xyz))
-    return np.exp(1j * phi)
+EXAMPLES_DIR = Path(__file__).parents[2].resolve() / "examples"
 
+assert EXAMPLES_DIR.exists()
 
-def strip(nd=3, ny=3, nz=2, no=2, a=2.0, nonorth=True, disorder=0.4, seed=0, complex_gauge=False):
-    rng = np.random.default_rng(seed)
-    e0 = np.diag(np.linspace(0.0, 1.5, no))
-    t = -np.eye(no) + 0.2 * (lambda M: M + M.T)(rng.normal(size=(no, no)))        # NN hopping block
-    s1 = (0.08 * np.eye(no) + 0.02 * (lambda M: M + M.T)(rng.normal(size=(no, no)))) if nonorth else np.zeros((no, no))
-    npl = 3                                         # x-planes per block
-    nb = nd + 2
-    nx = nb * npl
-    sites = np.array([(ix, iy, iz) for ix in range(nx) for iy in range(ny) for iz in range(nz)])
-    xyz = sites * a
-    blocks = sites[:, 0] // npl
-    ns = len(sites)
-    idx = {tuple(s): i for i, s in enumerate(sites)}
-    dis = np.zeros(ns)
-    dev = (blocks > 0) & (blocks < nb - 1)
-    dis[dev] = disorder * rng.uniform(-1, 1, dev.sum())
-    H = sp.lil_matrix((ns * no, ns * no))
-    S = sp.lil_matrix((ns * no, ns * no))
-    for i, s in enumerate(sites):
-        o = slice(i * no, (i + 1) * no)
-        H[o, o] = e0 + dis[i] * np.eye(no)
-        S[o, o] = np.eye(no)
-        for d in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-            j = idx.get(tuple(s + d))
-            if j is None:
-                continue
-            p = slice(j * no, (j + 1) * no)
-            H[o, p] = t; H[p, o] = t.T
-            S[o, p] = s1; S[p, o] = s1.T
-    H, S = H.tocsr(), S.tocsr()
-    if complex_gauge:
-        D = sp.diags(gauge_phase(xyz, no))
-        H, S = (D @ H @ D.conj().T).tocsr(), (D @ S @ D.conj().T).tocsr()
-    lead = _lead_cell(e0, t, s1, ny, nz, no, a, npl, complex_gauge)
-    meta = dict(name="strip", units=dict(energy="eV", length="Angstrom"), axis=0, nblocks=nb,
-                transport=dict(device_blocks=list(range(1, nb - 1)), lead_left_block=0, lead_right_block=nb - 1),
-                edges=dict(Ec_lead=0.0))
-    return dict(labels=np.array(["X"] * ns), xyz=xyz.astype(float), norb=np.full(ns, no), blocks=blocks,
-                H=H, S=S, lead=lead, meta=meta)
+CONFIGS = list(EXAMPLES_DIR.glob("**/quatrex_config.toml"))
+EXAMPLES = [
+    pytest.param(
+        (config.parent, "dist" in config.parent.stem),
+        id="-".join(config.parent.parts[-3:]),
+    )
+    for config in CONFIGS
+]
 
 
-def _lead_cell(e0, t, s1, ny, nz, no, a, npl, complex_gauge):
-    """H00, S00 of one pristine cell and H01, S01 to the next, in the same orbital order as the blocks."""
-    two = strip_pristine(ny, nz, no, a, npl, e0, t, s1, complex_gauge)
-    n = two["n"]
-    H, S = two["H"], two["S"]
-    return dict(H00=H[:n, :n].tocsr(), H01=H[:n, n:].tocsr(), S00=S[:n, :n].tocsr(), S01=S[:n, n:].tocsr())
+PARTITIONS = [
+    (2, 1, 1),
+    (2, 2, 2),
+]
+
+OVERLAP_DISTANCES = [
+    10.0,
+    15.0,
+]
+
+OVERLAP_HOPS = [
+    1,
+    2,
+]
 
 
-def strip_pristine(ny, nz, no, a, npl, e0, t, s1, complex_gauge):
-    sites = np.array([(ix, iy, iz) for ix in range(2 * npl) for iy in range(ny) for iz in range(nz)])
-    idx = {tuple(s): i for i, s in enumerate(sites)}
-    ns = len(sites)
-    H = sp.lil_matrix((ns * no, ns * no), dtype=complex)
-    S = sp.lil_matrix((ns * no, ns * no), dtype=complex)
-    for i, s in enumerate(sites):
-        o = slice(i * no, (i + 1) * no)
-        H[o, o] = e0; S[o, o] = np.eye(no)
-        for d in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-            j = idx.get(tuple(s + d))
-            if j is None:
-                continue
-            p = slice(j * no, (j + 1) * no)
-            H[o, p] = t; H[p, o] = t.T; S[o, p] = s1; S[p, o] = s1.T
-    H, S = H.tocsr(), S.tocsr()
-    if complex_gauge:
-        D = sp.diags(gauge_phase(sites * a, no))
-        H, S = D @ H @ D.conj().T, D @ S @ D.conj().T
-    else:
-        H, S = H.real, S.real
-    return dict(H=sp.csr_matrix(H), S=sp.csr_matrix(S), n=ns * no // 2)
+@pytest.fixture(params=EXAMPLES, scope="function")
+def example(request: pytest.FixtureRequest) -> tuple[Path, bool]:
+    return request.param
 
 
-def dense_T(inp, E, eta=1e-6):
-    """Caroli T(E) on the device with Sigma from the unfolded cell (qtmg.abtb.sancho_rubio)."""
-    from qtmg.abtb import sancho_rubio
-    m = inp["meta"]["transport"]
-    ob = np.repeat(inp["blocks"], inp["norb"])
-    dev = np.concatenate([np.where(ob == b)[0] for b in m["device_blocks"]])
-    L, R = np.where(ob == m["lead_left_block"])[0], np.where(ob == m["lead_right_block"])[0]
-    z = E + 1j * eta
-    A = (z * inp["S"] - inp["H"]).toarray()
-    ld = inp["lead"]
-    A00 = (z * ld["S00"] - ld["H00"]).toarray()
-    A01 = (z * ld["S01"] - ld["H01"]).toarray()
-    A10 = (z * ld["S01"].conj().T - ld["H01"].conj().T).toarray()
-    gL = sancho_rubio(A00, a=A10, b=A01)
-    gR = sancho_rubio(A00, a=A01, b=A10)
-    SL = A[np.ix_(dev, L)] @ gL @ A[np.ix_(L, dev)]
-    SR = A[np.ix_(dev, R)] @ gR @ A[np.ix_(R, dev)]
-    Ad = (E * inp["S"] - inp["H"]).toarray()[np.ix_(dev, dev)] - SL - SR
-    G = np.linalg.inv(Ad)
-    GL, GR = 1j * (SL - SL.conj().T), 1j * (SR - SR.conj().T)
-    return float(np.real(np.trace(GR @ G @ GL @ G.conj().T))), SL, SR, dev
+@pytest.fixture(params=PARTITIONS)
+def partitions(request: pytest.FixtureRequest) -> tuple[int, int, int]:
+    return request.param
+
+
+@pytest.fixture(params=OVERLAP_DISTANCES)
+def overlap_distance(request: pytest.FixtureRequest) -> float:
+    return request.param
+
+
+@pytest.fixture(params=OVERLAP_HOPS)
+def overlap_hops(request: pytest.FixtureRequest) -> int:
+    return request.param
 
 
 @pytest.fixture
-def real_strip():
-    return strip()
+def adjust_config_paths():
+    """
+    A factory fixture that returns a function to adjust config paths.
+    """
+
+    def _adjust_config_paths(quatrex_config_path: Path, tmp_config_path: Path):
+        """Adjusts the input directory path in the temporary config to point
+        to the example's input directory.
+
+        Parameters
+        ----------
+        quatrex_config_path : Path
+            The path to the original config file in the example directory.
+        tmp_config_path : Path
+            The path to the temporary config file that will be used for
+            testing.
+
+        """
+        # Read the original config to find the input directory.
+        with open(quatrex_config_path, "rb") as f:
+            config = tomllib.load(f)
+
+        config_text = quatrex_config_path.read_text()
+
+        input_dir = config.get("input_dir")
+        if input_dir is None:
+            # If the input directory is not specified, we assume it is
+            # "inputs" relative to the config file.
+            abs_input_dir = str((quatrex_config_path.parent / "inputs").resolve())
+            config_text = f'input_dir = "{abs_input_dir}"\n' + config_text
+
+        elif not Path(input_dir).is_absolute():
+            abs_input_dir = str((quatrex_config_path.parent / input_dir).resolve())
+            config_text = config_text.replace(input_dir, abs_input_dir)
+
+        # Copy the config and replace the input directory with the absolute path.
+        tmp_config_path.write_text(config_text)
+
+    return _adjust_config_paths
+
+
+@dataclass
+class DeviceSetup:
+    """Device, coordinates, lattice, and core partition for a test."""
+
+    config: object
+    device: object
+    coords: NDArray
+    lattice: np.ndarray
+    periodic: tuple[bool, bool, bool]
+    partitions: tuple[int, int, int]
+    partition: Partition
+
+    @property
+    def n_orbitals(self) -> int:
+        return self.coords.shape[0]
+
+
+def _expand_lattice(device, config) -> np.ndarray:
+    """Return the lattice vectors spanning the region to be partitioned."""
+    lattice_vectors = np.array(device.lattice_vectors)
+    if config.device.construct_from_unit_cell:
+        transport_ind = "abc".index(config.device.transport_direction)
+        lattice_vectors[:, transport_ind] *= (
+            config.device.num_transport_cells
+            * config.device.neighbor_cell_cutoff[transport_ind]
+        )
+    return lattice_vectors
+
+
+def _read_periodicity(config) -> tuple[bool, bool, bool]:
+    """Read the periodic boundary conditions from the `structure.xyz` file."""
+    structure_file = config.input_dir / "structure.xyz"
+    with open(structure_file, "r", encoding="utf-8") as f:
+        f.readline()  # Skip atom count.
+        header = f.readline()
+
+    match = re.search(r'pbc="([^"]+)"', header)
+    if match is None:
+        raise ValueError(f'No pbc="..." entry found in header of {structure_file}.')
+
+    pbc = tuple(val.upper() in ("T", "TRUE", "1") for val in match.group(1).split())
+    if len(pbc) != 3:
+        raise ValueError(f"Expected 3 pbc entries in {structure_file}, got {len(pbc)}.")
+    return pbc
 
 
 @pytest.fixture
-def complex_strip():
-    return strip(complex_gauge=True)
+def device_setup(
+    example: tuple[Path, bool],
+    tmp_path: Path,
+    adjust_config_paths: Callable,
+    partitions: tuple[int, int, int],
+) -> DeviceSetup:
+    """Build the device and its core partition from a temporary config."""
+    example_path, distributed = example
+    if distributed:
+        pytest.skip("Skipping single-rank test for distributed example.")
+
+    tmp_config_path = tmp_path / "quatrex_config.toml"
+    adjust_config_paths(example_path / "quatrex_config.toml", tmp_config_path)
+
+    config = parse_config(tmp_config_path)
+    setup_context(config)
+    device = create_device(config)
+
+    coords = device.orbital_coordinates
+    lattice = _expand_lattice(device, config)
+    periodic = _read_periodicity(config)
+    partition = partition_orbitals(coords, lattice, partitions, periodic=periodic)
+
+    return DeviceSetup(
+        config=config,
+        device=device,
+        coords=coords,
+        lattice=lattice,
+        periodic=periodic,
+        partitions=partitions,
+        partition=partition,
+    )
+
+
+@pytest.fixture
+def hops_graph(device_setup: DeviceSetup):
+    """Symmetrized orbital graph used for hop-based overlaps."""
+    formalism = device_setup.config.formalism
+    if formalism == "negf":
+        pytest.skip(
+            "The negf formalism handles the graph differently and needs no iterative solving."
+        )
+    if formalism != "wf":
+        raise ValueError(f"Unknown formalism: {formalism}")
+
+    tmp = device_setup.device.hamiltonians[(0, 0, 0)]
+    tmp = (tmp.conj().T + tmp).tocsr()
+    tmp.eliminate_zeros()
+
+    diff = tmp - tmp.conj().T
+    assert diff.nnz == 0 or xp.allclose(diff.data, 0), "Hamiltonian is not Hermitian"
+    return tmp
