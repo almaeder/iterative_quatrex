@@ -109,8 +109,8 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             self._solvers[k].solve(
                 a_k,
                 xp.zeros(idx.size, dtype=self.dtype),
-                reuse_analysis=False,
-                reuse_factorization=False,
+                reuse_analysis=True,
+                reuse_factorization=True,
             )
             submatrices.append(a_k)
 
@@ -135,7 +135,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             z_k = self._solvers[k].solve(
                 a_k,
                 x_2d[idx],
-                reuse_analysis=False,
+                reuse_analysis=True,
                 reuse_factorization=True,
             )
             if z_k.ndim == 1:
