@@ -1,0 +1,210 @@
+# Copyright (c) 2024-2026 ETH Zurich and the authors of the qtmg package.
+
+"""Synthetic unit tests for the single-level Schwarz preconditioner."""
+
+import numpy as np
+import pytest
+
+from qtmg.partitioning.core_partitioner import partition_orbitals
+from qtmg.partitioning.overlap_addition import add_overlap
+from qtmg.schwarz.schwarz import SchwarzPreconditioner
+from qttools import sparse, xp
+from qttools.wave_function_solver.superlu import SuperLU
+
+
+def _chain_system(
+    n: int = 8,
+    partitions: tuple[int, int, int] = (2, 1, 1),
+    overlap_hops: int = 1,
+    boundary_sigma: complex = -0.5j,
+):
+    """1D tight-binding chain with open-boundary self-energy at both ends."""
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, partitions)
+
+    # Tridiagonal matrix: 2.5 on diagonal, -1.0 on off-diagonals + boundary Sigma.
+    diag = xp.full(n, 2.5 + 0.0j, dtype=xp.complex128)
+    diag[0] += boundary_sigma
+    diag[-1] += boundary_sigma
+    off = xp.full(n - 1, -1.0 + 0.0j, dtype=xp.complex128)
+    a = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+
+    op = add_overlap(partition, coords, lattice, overlap_hops=overlap_hops, graph=a)
+    return coords, lattice, a, op
+
+
+def test_requires_preprocess():
+    """Applying the preconditioner before preprocess() raises RuntimeError."""
+    _, _, _, op = _chain_system(n=4)
+    precond = SchwarzPreconditioner(op, SuperLU)
+
+    with pytest.raises(RuntimeError, match="preprocessed"):
+        _ = precond @ xp.ones(4, dtype=xp.complex128)
+
+
+def test_single_domain_exact_solve():
+    """With a single domain and no CAP, Schwarz reproduces the exact inverse."""
+    _, _, a, op = _chain_system(n=6, partitions=(1, 1, 1), overlap_hops=0)
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=0.0)
+    precond.preprocess(a)
+
+    b = xp.arange(1, 7, dtype=xp.complex128)
+    x = precond @ b
+    xp.testing.assert_allclose(a @ x, b, atol=1e-12)
+
+    # 2D block RHS (for block GMRES).
+    b_block = xp.stack([b, b.conj() + 1j], axis=1)
+    x_block = precond @ b_block
+    assert x_block.shape == b_block.shape
+    xp.testing.assert_allclose(a @ x_block, b_block, atol=1e-12)
+
+
+@pytest.mark.parametrize("cap_strength", [2.0, -1.5])
+def test_quadratic_cap_potential_values(cap_strength: float):
+    """CAP adds i * cap_strength * (d / reach)**2 to the diagonal of A_kk."""
+    # Asymmetric orbital positions so domain 0 and domain 1 have different overlap distances:
+    # Domain 0: x in [0, 2) -> {0.0, 1.0}; Domain 1: x in [2, 4] -> {2.5, 3.8}.
+    # Global reach = 1.0 (from domain 1's overlap orbital at x=1.0).
+    coords = xp.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.5, 0.0, 0.0], [3.8, 0.0, 0.0]]
+    )
+    lattice = np.diag([4.0, 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (2, 1, 1))
+    op = add_overlap(partition, coords, lattice, overlap_distance=1.1)
+
+    a = sparse.eye(4, format="csr", dtype=xp.complex128) * 3.0
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=cap_strength)
+    precond.preprocess(a)
+
+    # Domain 0: core [0, 1] (d=0), overlap [2] (d=0.5) -> CAP = i * s * [0, 0, 0.25].
+    diag_0 = precond._submatrices[0].diagonal()
+    xp.testing.assert_allclose(
+        diag_0,
+        xp.asarray([3.0, 3.0, 3.0 + 1j * cap_strength * 0.25]),
+        atol=1e-12,
+    )
+
+    # Domain 1: core [2, 3] (d=0), overlap [1] (d=1.0) -> CAP = i * s * [0, 0, 1.0].
+    diag_1 = precond._submatrices[1].diagonal()
+    xp.testing.assert_allclose(
+        diag_1,
+        xp.asarray([3.0, 3.0, 3.0 + 1j * cap_strength * 1.0]),
+        atol=1e-12,
+    )
+
+
+def test_ras_vs_weighted_mode():
+    """Verify RAS and weighted partition-of-unity combination against dense solves."""
+    _, _, a, op = _chain_system(n=6, partitions=(2, 1, 1), overlap_hops=1)
+    a_dense = a.toarray()
+    b = xp.arange(1, 7, dtype=xp.complex128)
+
+    # Hand-computed local solves.
+    z = []
+    for k in range(op.n_domains):
+        idx = op.indices[k]
+        z.append(xp.linalg.solve(a_dense[xp.ix_(idx, idx)], b[idx]))
+
+    expected_ras = xp.zeros(6, dtype=xp.complex128)
+    expected_weighted = xp.zeros(6, dtype=xp.complex128)
+    for k in range(op.n_domains):
+        idx = op.indices[k]
+        n_core = op.n_core(k)
+        expected_ras[idx[:n_core]] = z[k][:n_core]
+        expected_weighted[idx] += op.weights[k] * z[k]
+
+    ras = SchwarzPreconditioner(op, SuperLU, cap_strength=0.0, mode="ras")
+    ras.preprocess(a)
+    xp.testing.assert_allclose(ras @ b, expected_ras, atol=1e-12)
+
+    weighted = SchwarzPreconditioner(op, SuperLU, cap_strength=0.0, mode="weighted")
+    weighted.preprocess(a)
+    xp.testing.assert_allclose(weighted @ b, expected_weighted, atol=1e-12)
+
+
+def test_linear_operator_and_block_matmat():
+    """SchwarzPreconditioner works as a LinearOperator for 1D and 2D block RHS."""
+    _, _, a, op = _chain_system(n=8, partitions=(2, 1, 1), overlap_hops=1)
+    precond = SchwarzPreconditioner(op, lambda: SuperLU(), cap_strength=1.0)
+    precond.preprocess(a)
+
+    assert isinstance(precond, sparse.linalg.LinearOperator)
+    assert precond.shape == (8, 8)
+    assert precond.dtype == xp.dtype(xp.complex128)
+
+    rng = np.random.default_rng(0)
+    x_block = xp.asarray(rng.standard_normal((8, 3)) + 1j * rng.standard_normal((8, 3)))
+    y_block = precond @ x_block
+    assert y_block.shape == (8, 3)
+
+    for col in range(3):
+        xp.testing.assert_allclose(
+            y_block[:, col], precond @ x_block[:, col], atol=1e-12
+        )
+
+
+def test_empty_domain_handled():
+    """Domains with zero orbitals are skipped without error."""
+    coords = xp.asarray([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    lattice = np.diag([4.0, 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (4, 1, 1))
+    op = add_overlap(partition, coords, lattice, overlap_distance=0.5)
+    a = sparse.diags(
+        [xp.asarray([2.0, 3.0], dtype=xp.complex128)], offsets=[0], format="csr"
+    )
+
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=1.0)
+    precond.preprocess(a)
+
+    b = xp.asarray([4.0, 9.0], dtype=xp.complex128)
+    xp.testing.assert_allclose(precond @ b, xp.asarray([2.0, 3.0]), atol=1e-12)
+
+
+def test_reduces_gmres_iterations():
+    """Preconditioned GMRES converges faster than unpreconditioned GMRES."""
+    _, _, a, op = _chain_system(n=40, partitions=(4, 1, 1), overlap_hops=2)
+    b = xp.zeros(40, dtype=xp.complex128)
+    b[0] = 1.0
+
+    precond = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5)
+    precond.preprocess(a)
+
+    iters_unpre = 0
+    iters_pre = 0
+
+    def _cb_unpre(_):
+        nonlocal iters_unpre
+        iters_unpre += 1
+
+    def _cb_pre(_):
+        nonlocal iters_pre
+        iters_pre += 1
+
+    x_unpre, info_unpre = sparse.linalg.gmres(
+        a, b, rtol=1e-10, restart=5, callback=_cb_unpre
+    )
+    x_pre, info_pre = sparse.linalg.gmres(
+        a, b, M=precond, rtol=1e-10, restart=5, callback=_cb_pre
+    )
+
+    assert info_unpre == 0 and info_pre == 0
+    xp.testing.assert_allclose(a @ x_pre, b, atol=1e-9)
+    xp.testing.assert_allclose(x_pre, x_unpre, atol=1e-9)
+    assert iters_pre < iters_unpre
+
+
+def test_invalid_arguments():
+    """Invalid solver_factory, mode, or preprocess matrix shape raise errors."""
+    _, _, a, op = _chain_system(n=4)
+
+    with pytest.raises(TypeError, match="callable"):
+        SchwarzPreconditioner(op, SuperLU())  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="mode"):
+        SchwarzPreconditioner(op, SuperLU, mode="invalid")
+
+    precond = SchwarzPreconditioner(op, SuperLU)
+    with pytest.raises(ValueError, match="shape"):
+        precond.preprocess(a[:3, :3])
