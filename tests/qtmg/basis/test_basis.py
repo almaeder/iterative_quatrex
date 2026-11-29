@@ -307,6 +307,127 @@ def test_custom_local_eigenproblem_composition():
     assert basis.prolongation.shape == (8, 4)
 
 
+def test_dense_solver_coarse_selector_and_energy_reuse():
+    """DenseHermitianEigenSolver(selector=...) filters per domain and supports energy reuse."""
+    h, s, op = _chain_hs(n=18, partitions=(3, 1, 1), overlap_hops=1)
+    problem = HamiltonianOverlapProblem(h, s)
+
+    # Coarse filter keeping 6 modes around the midpoint of the energy sweep [1.0, 2.5].
+    coarse_selector = NearestModesSelector(target_energy=1.75, n_modes=6)
+    coarse_solver = DenseHermitianEigenSolver(selector=coarse_selector)
+
+    call_count = 0
+
+    def counting_solver(lhs, rhs):
+        nonlocal call_count
+        call_count += 1
+        return coarse_solver.solve(lhs, rhs)
+
+    builder_coarse = BasisBuilder(op, problem, counting_solver)
+    spectrum_coarse = builder_coarse.compute_spectrum()
+    assert call_count == op.n_domains
+
+    # Verify per-domain filtered shapes, compact buffers, and GEP residuals.
+    for k in range(op.n_domains):
+        lhs_k, rhs_k = problem.build(k, op)
+        vals_k = spectrum_coarse.eigenvalues[k]
+        vecs_k = spectrum_coarse.eigenvectors[k]
+        n_k = int(op.indices[k].size)
+        m_k = min(6, n_k)
+
+        assert vals_k.shape == (m_k,)
+        assert vecs_k.shape == (n_k, m_k)
+        assert vecs_k.base is None  # Compact copy, not a view of full (n_k, n_k).
+
+        lhs_d = lhs_k.toarray()
+        rhs_d = rhs_k.toarray()
+        xp.testing.assert_allclose(
+            lhs_d @ vecs_k, (rhs_d @ vecs_k) * vals_k[None, :], atol=1e-11
+        )
+        xp.testing.assert_allclose(
+            vecs_k.conj().T @ rhs_d @ vecs_k,
+            xp.eye(m_k, dtype=vecs_k.dtype),
+            atol=1e-11,
+        )
+
+    # Compare fine energy selections against an unfiltered reference builder.
+    builder_ref = BasisBuilder(op, problem, DenseHermitianEigenSolver())
+    for energy in (1.2, 1.8, 2.3):
+        fine_sel = NearestModesSelector(target_energy=energy, n_modes=2)
+        basis_coarse = builder_coarse.build(selector=fine_sel)
+        basis_ref = builder_ref.build(selector=fine_sel)
+
+        assert basis_coarse.n_coarse == basis_ref.n_coarse
+        for k in range(op.n_domains):
+            xp.testing.assert_allclose(
+                basis_coarse.eigenvalues[k], basis_ref.eigenvalues[k], atol=1e-11
+            )
+
+    # No additional eigensolves occurred during the energy sweep.
+    assert call_count == op.n_domains
+
+
+def test_solve_local_eigenproblems_and_builder_spectrum_selector():
+    """solve_local_eigenproblems and BasisBuilder.spectrum_selector filter per domain."""
+    h, s, op = _chain_hs(n=12, partitions=(2, 1, 1), overlap_hops=1)
+    problem = HamiltonianOverlapProblem(h, s)
+    solver = DenseHermitianEigenSolver()
+
+    spectrum = solve_local_eigenproblems(
+        op, problem, solver, selector=SmallestModesSelector(3)
+    )
+    for k in range(op.n_domains):
+        assert spectrum.eigenvalues[k].shape == (3,)
+        assert spectrum.eigenvectors[k].shape == (op.indices[k].size, 3)
+        assert spectrum.eigenvectors[k].base is None
+
+    # Empty selection produces 0-column arrays cleanly.
+    empty_spec = solve_local_eigenproblems(
+        op, problem, solver, selector=WindowSelector(100.0, 200.0)
+    )
+    for k in range(op.n_domains):
+        assert empty_spec.eigenvalues[k].shape == (0,)
+        assert empty_spec.eigenvectors[k].shape == (op.indices[k].size, 0)
+
+    # BasisBuilder with spectrum_selector caches only the pre-filtered modes.
+    builder = BasisBuilder(
+        op,
+        problem,
+        solver,
+        selector=SmallestModesSelector(2),
+        spectrum_selector=SmallestModesSelector(4),
+    )
+    basis = builder.build()
+    assert builder.spectrum is not None
+    assert all(v.shape[1] == 4 for v in builder.spectrum.eigenvectors)
+    assert basis.n_coarse == 4
+
+
+def test_build_basis_filters_during_solve():
+    """One-shot build_basis invokes selector once per domain and matches BasisBuilder."""
+    h, s, op = _chain_hs(n=12, partitions=(3, 1, 1), overlap_hops=1)
+    problem = HamiltonianOverlapProblem(h, s)
+    solver = DenseHermitianEigenSolver()
+    inner_selector = NearestModesSelector(target_energy=1.5, n_modes=2)
+
+    selector_calls = 0
+
+    def counting_selector(vals, vecs):
+        nonlocal selector_calls
+        selector_calls += 1
+        return inner_selector.select(vals, vecs)
+
+    basis_oneshot = build_basis(op, problem, solver, selector=counting_selector)
+    assert selector_calls == op.n_domains
+
+    basis_ref = BasisBuilder(op, problem, solver).build(selector=inner_selector)
+    assert basis_oneshot.n_coarse == basis_ref.n_coarse
+    for k in range(op.n_domains):
+        xp.testing.assert_allclose(
+            basis_oneshot.eigenvalues[k], basis_ref.eigenvalues[k], atol=1e-12
+        )
+
+
 def test_invalid_arguments():
     """Invalid inputs raise clear ValueError / TypeError."""
     h, s, op = _chain_hs(n=6, partitions=(2, 1, 1), overlap_hops=1)
@@ -325,3 +446,16 @@ def test_invalid_arguments():
         solve_local_eigenproblems(op, "bad", DenseHermitianEigenSolver())  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="LocalEigenSolver"):
         solve_local_eigenproblems(op, HamiltonianOverlapProblem(h), "bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="selector"):
+        DenseHermitianEigenSolver(selector="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="selector"):
+        solve_local_eigenproblems(
+            op, HamiltonianOverlapProblem(h), DenseHermitianEigenSolver(), selector="bad"  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="selector"):
+        BasisBuilder(
+            op,
+            HamiltonianOverlapProblem(h),
+            DenseHermitianEigenSolver(),
+            spectrum_selector="bad",  # type: ignore[arg-type]
+        )

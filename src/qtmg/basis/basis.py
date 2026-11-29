@@ -279,10 +279,13 @@ class LocalEigenSolver(ABC):
 class DenseHermitianEigenSolver(LocalEigenSolver):
     """Dense Hermitian (generalized) eigensolver using ``qttools.kernels.linalg.eigh``.
 
-    Computes the full local eigendecomposition on either CPU or GPU
-    (matching the active ``xp`` array module), returning all eigenpairs
-    so the resulting :class:`LocalSpectrum` can be reused across
-    multiple energies and :class:`ModeSelector` instances.
+    Computes the local eigendecomposition on either CPU or GPU
+    (matching the active ``xp`` array module). By default all eigenpairs
+    are returned so the resulting :class:`LocalSpectrum` can be reused
+    across multiple energies and :class:`ModeSelector` instances; an
+    optional coarse ``selector`` can be supplied to immediately discard
+    out-of-range modes per domain and keep memory bounded while still
+    supporting reuse across an energy sweep.
 
     Parameters
     ----------
@@ -291,8 +294,13 @@ class DenseHermitianEigenSolver(LocalEigenSolver):
         ``"cupy"``). If ``None``, uses the active ``xp`` module.
     symmetrize : bool, optional
         If ``True`` (default), explicitly Hermitian-symmetrizes the
-        dense matrices :math:`\\frac{1}{2}(M + M^H)` before solving to
-        suppress round-off asymmetry.
+        local matrices :math:`\\frac{1}{2}(M + M^H)` in sparse format
+        before converting to dense to suppress round-off asymmetry.
+    selector : ModeSelector, Callable, or None, optional
+        Optional coarse-grained mode selector applied immediately after
+        each local ``eigh`` call. When provided, only the selected
+        eigenpairs are retained as compact contiguous copies and the
+        full ``(n_k, n_k)`` eigenvector matrix is freed immediately.
 
     """
 
@@ -301,9 +309,12 @@ class DenseHermitianEigenSolver(LocalEigenSolver):
         compute_module: str | None = None,
         *,
         symmetrize: bool = True,
+        selector: "ModeSelector | Callable | None" = None,
     ) -> None:
+        _validate_selector(selector)
         self.compute_module = compute_module
         self.symmetrize = bool(symmetrize)
+        self.selector = selector
 
     def solve(
         self,
@@ -311,23 +322,23 @@ class DenseHermitianEigenSolver(LocalEigenSolver):
         rhs: sparse.spmatrix | None = None,
     ) -> tuple[NDArray, NDArray]:
         """Solves the dense Hermitian (generalized) eigenvalue problem."""
-        lhs_dense = lhs.toarray()
         if self.symmetrize:
-            lhs_dense = 0.5 * (lhs_dense + lhs_dense.conj().T)
-
-        if rhs is None:
-            rhs_dense = None
-        else:
-            rhs_dense = rhs.toarray()
-            if self.symmetrize:
-                rhs_dense = 0.5 * (rhs_dense + rhs_dense.conj().T)
+            lhs = 0.5 * (lhs + lhs.conj().T)
+            if rhs is not None:
+                rhs = 0.5 * (rhs + rhs.conj().T)
 
         vals, vecs = linalg.eigh(
-            lhs_dense,
-            B=rhs_dense,
+            lhs.toarray(),
+            B=rhs.toarray() if rhs is not None else None,
             compute_module=self.compute_module,
             output_module=xp.__name__,
+            overwrite_a=True,
+            overwrite_b=True,
         )
+
+        if self.selector is not None:
+            vals, vecs = _filter_eigenpairs(vals, vecs, self.selector)
+
         return vals, vecs
 
 
@@ -500,6 +511,18 @@ def _call_solver(
     raise TypeError("eigensolver must be a LocalEigenSolver instance or a callable.")
 
 
+def _validate_selector(selector: ModeSelector | Callable | None) -> None:
+    """Validates that ``selector`` is a ``ModeSelector``, callable, or ``None``."""
+    if (
+        selector is not None
+        and not isinstance(selector, ModeSelector)
+        and not callable(selector)
+    ):
+        raise TypeError(
+            "selector must be a ModeSelector instance, a callable, or None."
+        )
+
+
 def _call_selector(
     selector: ModeSelector | Callable | None,
     eigenvalues: NDArray,
@@ -514,10 +537,29 @@ def _call_selector(
     raise TypeError("selector must be a ModeSelector instance, a callable, or None.")
 
 
+def _filter_eigenpairs(
+    eigenvalues: NDArray,
+    eigenvectors: NDArray,
+    selector: ModeSelector | Callable,
+) -> tuple[NDArray, NDArray]:
+    """Filters eigenpairs and returns compact copies to release full buffers."""
+    sel = _call_selector(selector, eigenvalues, eigenvectors)
+    if sel.size == 0:
+        return (
+            xp.empty(0, dtype=eigenvalues.dtype),
+            xp.empty((eigenvectors.shape[0], 0), dtype=eigenvectors.dtype),
+        )
+    return (
+        xp.ascontiguousarray(eigenvalues[sel]),
+        xp.ascontiguousarray(eigenvectors[:, sel]),
+    )
+
+
 def solve_local_eigenproblems(
     overlapping: OverlappingPartition,
     eigenproblem: LocalEigenproblem | Callable,
     eigensolver: LocalEigenSolver | Callable,
+    selector: ModeSelector | Callable | None = None,
 ) -> LocalSpectrum:
     """Solves the local eigenproblem on every domain of ``overlapping``.
 
@@ -529,13 +571,21 @@ def solve_local_eigenproblems(
         Builds ``(lhs_k, rhs_k)`` for each ``domain_id``.
     eigensolver : LocalEigenSolver or Callable
         Solves ``(lhs_k, rhs_k)`` and returns ``(eigenvalues, eigenvectors)``.
+    selector : ModeSelector, Callable, or None, optional
+        Optional per-domain mode selector applied immediately after each
+        domain solve. Keeps only the selected eigenpairs as compact
+        copies so full ``(n_k, n_k)`` eigenvector matrices are not
+        accumulated across domains. Default is ``None`` (keep all
+        eigenpairs returned by ``eigensolver``).
 
     Returns
     -------
     LocalSpectrum
-        Unfiltered eigenpairs per domain, reusable across energies.
+        Per-domain eigenpairs (optionally pre-filtered by ``selector``),
+        reusable across energies.
 
     """
+    _validate_selector(selector)
     eigenvalues: list[NDArray] = []
     eigenvectors: list[NDArray] = []
 
@@ -547,6 +597,8 @@ def solve_local_eigenproblems(
 
         lhs_k, rhs_k = _call_problem(eigenproblem, k, overlapping)
         vals_k, vecs_k = _call_solver(eigensolver, lhs_k, rhs_k)
+        del lhs_k, rhs_k
+
         vals_k = xp.asarray(vals_k)
         vecs_k = xp.asarray(vecs_k)
         if vecs_k.ndim != 2 or vecs_k.shape[0] != idx.size:
@@ -559,6 +611,10 @@ def solve_local_eigenproblems(
                 f"Domain {k}: eigenvalues length {vals_k.shape} does not match "
                 f"eigenvector count {vecs_k.shape[1]}."
             )
+
+        if selector is not None:
+            vals_k, vecs_k = _filter_eigenpairs(vals_k, vecs_k, selector)
+
         eigenvalues.append(vals_k)
         eigenvectors.append(vecs_k)
 
@@ -723,6 +779,11 @@ class BasisBuilder:
     selector : ModeSelector, Callable, or None, optional
         Default mode selector used by :meth:`build`. Default is ``None``
         (keep all modes).
+    spectrum_selector : ModeSelector, Callable, or None, optional
+        Optional coarse-grained selector applied per domain inside
+        :meth:`compute_spectrum` to limit cached spectrum memory while
+        still allowing :meth:`build` to re-select modes across energies.
+        Default is ``None``.
     apply_pou : bool, optional
         Whether to weight local modes by the partition of unity. Default
         is ``True``.
@@ -742,14 +803,18 @@ class BasisBuilder:
         eigensolver: LocalEigenSolver | Callable,
         selector: ModeSelector | Callable | None = None,
         *,
+        spectrum_selector: ModeSelector | Callable | None = None,
         apply_pou: bool = True,
         normalize_columns: bool = True,
         norm_tol: float = 1e-12,
     ) -> None:
+        _validate_selector(selector)
+        _validate_selector(spectrum_selector)
         self.overlapping = overlapping
         self.eigenproblem = eigenproblem
         self.eigensolver = eigensolver
         self.selector = selector
+        self.spectrum_selector = spectrum_selector
         self.apply_pou = bool(apply_pou)
         self.normalize_columns = bool(normalize_columns)
         self.norm_tol = float(norm_tol)
@@ -766,6 +831,7 @@ class BasisBuilder:
             self.overlapping,
             self.eigenproblem,
             self.eigensolver,
+            selector=self.spectrum_selector,
         )
         return self._spectrum
 
@@ -815,13 +881,24 @@ def build_basis(
     normalize_columns: bool = True,
     norm_tol: float = 1e-12,
 ) -> CoarseBasis:
-    """Convenience one-shot wrapper around :class:`BasisBuilder`."""
-    return BasisBuilder(
+    """One-shot local basis construction with per-domain filtering.
+
+    Filters each domain's eigenpairs immediately after its local solve
+    so that full dense eigenvector matrices are never accumulated across
+    domains when spectrum reuse is not needed.
+
+    """
+    spectrum = solve_local_eigenproblems(
         overlapping=overlapping,
         eigenproblem=eigenproblem,
         eigensolver=eigensolver,
         selector=selector,
+    )
+    return assemble_basis(
+        overlapping=overlapping,
+        spectrum=spectrum,
+        selector=None,
         apply_pou=apply_pou,
         normalize_columns=normalize_columns,
         norm_tol=norm_tol,
-    ).build()
+    )
