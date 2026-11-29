@@ -16,6 +16,7 @@ from qtmg.basis import (
 from qtmg.gmres.gmres import BlockGMRES
 from qtmg.partitioning.core_partitioner import partition_orbitals
 from qtmg.partitioning.overlap_addition import add_overlap
+from qtmg.pipelines import two_level_preconditioner
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
 from qttools import sparse, xp
 from qttools.wave_function_solver.superlu import SuperLU
@@ -228,8 +229,6 @@ def test_two_level_schwarz_plus_coarse_reduces_gmres_iterations():
     )
 
     schwarz = SchwarzPreconditioner(op, SuperLU, cap_strength=0.0, mode="ras")
-    schwarz.preprocess(a)
-
     basis = build_basis(
         op,
         HamiltonianOverlapProblem(h, s),
@@ -237,19 +236,9 @@ def test_two_level_schwarz_plus_coarse_reduces_gmres_iterations():
         NearestModesSelector(target_energy=energy, n_modes=4),
     )
     coarse = CoarsePreconditioner(basis, SuperLU, restriction="galerkin")
-    coarse.preprocess(a)
 
-    def _apply_two_level(r):
-        z1 = schwarz @ r
-        z2 = z1 + coarse @ (r - a @ z1)
-        return z2 + schwarz @ (r - a @ z2)
-
-    two_level = LinearOperator(
-        shape=a.shape,
-        dtype=xp.complex128,
-        matvec=_apply_two_level,
-        matmat=_apply_two_level,
-    )
+    two_level = two_level_preconditioner(schwarz, coarse, mode="vcycle")
+    two_level.preprocess(a)
 
     b = xp.zeros((n, 2), dtype=xp.complex128)
     b[0, 0] = 1.0
