@@ -1,4 +1,4 @@
-# Copyright (c) 2024-2026 ETH Zurich and the authors of the quatrex package.
+# Copyright (c) 2024-2026 ETH Zurich and the authors of the qtmg package.
 
 """Extend the core partitions by an overlap region.
 
@@ -14,7 +14,6 @@ distances are measured with the minimum-image convention.
 
 """
 
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -43,6 +42,12 @@ class OverlappingPartition:
         Partition of unity. ``weights[k][i]`` is the weight of the
         orbital ``indices[k][i]`` in domain k. For every orbital, the
         weights of all domains containing it sum to 1.
+    overlap_distance : float | None
+        The requested overlap distance (in Å), if the overlap was defined
+        geometrically.
+    overlap_hops : int | None
+        The requested number of hops, if the overlap was defined by the
+        graph.
 
     """
 
@@ -50,6 +55,8 @@ class OverlappingPartition:
     indices: list
     distances: list
     weights: list
+    overlap_distance: float | None = None
+    overlap_hops: int | None = None
 
     @property
     def n_domains(self) -> int:
@@ -195,60 +202,6 @@ def _partition_of_unity(
     return [ramp / total[extended] for extended, ramp in zip(indices, ramps)]
 
 
-def _check_periodic_couplings(
-    graph,
-    fractional: NDArray,
-    periodic: tuple[bool, bool, bool],
-    max_nnz: int = 1 << 24,
-) -> None:
-    """Warns about periodic axes without couplings across the boundary.
-
-    An edge connecting orbitals that are more than half a cell apart
-    along an axis can only be a coupling across the periodic boundary.
-
-    Parameters
-    ----------
-    graph : sparse matrix
-        Matrix of shape (n_orbitals, n_orbitals) whose sparsity pattern
-        is the graph.
-    fractional : NDArray
-        Fractional orbital coordinates (wrapped along periodic axes)
-        with shape: (n_orbitals, 3)
-    periodic : tuple[bool, bool, bool]
-        Whether the device is periodic along each lattice vector.
-    max_nnz : int, optional
-        Approximate number of matrix entries handled at once, to bound
-        the memory use.
-
-    """
-    axes = [axis for axis in range(3) if periodic[axis]]
-    if not axes:
-        return
-
-    graph = graph.tocsr()
-    n_orbitals = graph.shape[0]
-    step = max(1, max_nnz * n_orbitals // max(graph.nnz, 1))
-
-    crossing = dict.fromkeys(axes, False)
-    for start in range(0, n_orbitals, step):
-        stop = min(start + step, n_orbitals)
-        pointer = graph.indptr[start : stop + 1]
-        columns = graph.indices[int(pointer[0]) : int(pointer[-1])]
-        rows = xp.repeat(xp.arange(start, stop), xp.diff(pointer))
-        for axis in axes:
-            if not crossing[axis]:
-                jump = abs(fractional[rows, axis] - fractional[columns, axis])
-                crossing[axis] = bool((jump > 0.5).any())
-
-    for axis in axes:
-        if not crossing[axis]:
-            warnings.warn(
-                f"Axis {axis} is periodic, but the graph has no coupling across "
-                "the periodic boundary.",
-                stacklevel=3,
-            )
-
-
 def add_overlap(
     partition: Partition,
     orbital_coordinates: NDArray,
@@ -282,9 +235,8 @@ def add_overlap(
         this number of hops on `graph` are added to its overlap.
     graph : sparse matrix, optional
         Matrix of shape (n_orbitals, n_orbitals) whose sparsity pattern
-        is the graph. It is assumed to be structurally symmetric. Needed
-        for `overlap_hops`, and, if given, used to warn about periodic
-        axes without couplings across the periodic boundary.
+        is the graph. It is assumed to be structurally symmetric. Only
+        needed (and used) for `overlap_hops`.
 
     Returns
     -------
@@ -297,22 +249,21 @@ def add_overlap(
     coords = xp.asarray(orbital_coordinates)
     n_orbitals = coords.shape[0]
 
+    pattern = None
     if overlap_hops is not None:
         overlap_hops = int(overlap_hops)
         if overlap_hops < 0:
             raise ValueError("overlap_hops must be non-negative.")
         if graph is None:
             raise ValueError("overlap_hops needs the graph.")
-    elif overlap_distance < 0:
-        raise ValueError("overlap_distance must be non-negative.")
-
-    if graph is not None and graph.shape != (n_orbitals, n_orbitals):
-        raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
-
-    # Only the pattern matters: abs() avoids cancellations in sums.
-    pattern = None
-    if overlap_hops is not None:
+        if graph.shape != (n_orbitals, n_orbitals):
+            raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
+        # Only the pattern matters: abs() avoids cancellations in sums.
         pattern = abs(graph).astype(xp.float32)
+    else:
+        overlap_distance = float(overlap_distance)
+        if overlap_distance < 0:
+            raise ValueError("overlap_distance must be non-negative.")
 
     # Fractional coordinates and the distance between opposite cell faces.
     fractional = fractional_coordinates(
@@ -320,9 +271,6 @@ def add_overlap(
     )
     inverse = np.linalg.inv(np.asarray(lattice_vectors))
     heights = 1 / np.linalg.norm(inverse, axis=0)
-
-    if graph is not None:
-        _check_periodic_couplings(graph, fractional, partition.periodic)
 
     indices, distances = [], []
     for domain_id, core_indices in enumerate(partition.core_indices):
@@ -347,4 +295,6 @@ def add_overlap(
         distances.append(distance[extended])
 
     weights = _partition_of_unity(indices, distances, n_orbitals)
-    return OverlappingPartition(partition, indices, distances, weights)
+    return OverlappingPartition(
+        partition, indices, distances, weights, overlap_distance, overlap_hops
+    )
