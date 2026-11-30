@@ -20,6 +20,9 @@ import numpy as np
 
 from qtmg.partitioning.core_partitioner import Partition, fractional_coordinates
 from qttools import NDArray, xp
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,7 @@ def _partition_of_unity(
     return [ramp / total[extended] for extended, ramp in zip(indices, ramps)]
 
 
+@profiler.profile(label="Partitioning: add_overlap", level="default")
 def add_overlap(
     partition: Partition,
     orbital_coordinates: NDArray,
