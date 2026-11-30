@@ -16,6 +16,7 @@ from qtmg.basis.eigen_solver import (
     DenseGeneralEigenSolver,
     DenseHermitianEigenSolver,
     LocalEigenSolver,
+    ShiftInvertEigenSolver,
 )
 from qtmg.basis.mode_selector import (
     AllModesSelector,
@@ -38,6 +39,7 @@ __all__ = [
     "LocalSpectrum",
     "ModeSelector",
     "NearestModesSelector",
+    "ShiftInvertEigenSolver",
     "SmallestModesSelector",
     "WindowSelector",
     "assemble_basis",
