@@ -3,24 +3,27 @@
 """Hk-GenEO coarse basis construction and coarse-space preconditioner."""
 
 from qtmg.basis.basis import (
-    AllModesSelector,
     BasisBuilder,
     CoarseBasis,
-    DenseGeneralEigenSolver,
-    DenseHermitianEigenSolver,
-    HamiltonianOverlapProblem,
-    LocalEigenproblem,
-    LocalEigenSolver,
     LocalSpectrum,
-    ModeSelector,
-    NearestModesSelector,
-    SmallestModesSelector,
-    WindowSelector,
     assemble_basis,
     build_basis,
     solve_local_eigenproblems,
 )
 from qtmg.basis.coarse_solve import CoarsePreconditioner
+from qtmg.basis.eigen_problem import HamiltonianOverlapProblem, LocalEigenproblem
+from qtmg.basis.eigen_solver import (
+    DenseGeneralEigenSolver,
+    DenseHermitianEigenSolver,
+    LocalEigenSolver,
+)
+from qtmg.basis.mode_selector import (
+    AllModesSelector,
+    ModeSelector,
+    NearestModesSelector,
+    SmallestModesSelector,
+    WindowSelector,
+)
 
 __all__ = [
     "AllModesSelector",
