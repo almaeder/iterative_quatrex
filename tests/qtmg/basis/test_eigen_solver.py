@@ -10,10 +10,12 @@ from qtmg.basis import (
     DenseHermitianEigenSolver,
     HamiltonianOverlapProblem,
     NearestModesSelector,
+    ShiftInvertEigenSolver,
     build_basis,
     solve_local_eigenproblems,
 )
 from qttools import sparse, xp
+from qttools.wave_function_solver.superlu import SuperLU
 
 
 @pytest.mark.parametrize("complex_hopping", [False, True])
@@ -236,3 +238,96 @@ def test_eigen_solver_invalid_arguments():
         DenseGeneralEigenSolver(selector="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="compute_module"):
         DenseGeneralEigenSolver(compute_module="bad")
+    with pytest.raises(TypeError, match="solver"):
+        ShiftInvertEigenSolver("bad", shift=0.0, n_modes=4)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_modes"):
+        ShiftInvertEigenSolver(SuperLU, shift=0.0, n_modes=0)
+    with pytest.raises(ValueError, match="ncv"):
+        ShiftInvertEigenSolver(SuperLU, shift=0.0, n_modes=4, ncv=5)
+    with pytest.raises(ValueError, match="tol"):
+        ShiftInvertEigenSolver(SuperLU, shift=0.0, n_modes=4, tol=0.0)
+    with pytest.raises(ValueError, match="max_restarts"):
+        ShiftInvertEigenSolver(SuperLU, shift=0.0, n_modes=4, max_restarts=-1)
+
+
+@pytest.mark.parametrize("non_orthogonal", [False, True])
+@pytest.mark.parametrize("cap_strength", [0.0, 0.4])
+def test_shift_invert_matches_dense_general(
+    chain_hs, non_orthogonal: bool, cap_strength: float
+):
+    """ShiftInvertEigenSolver matches DenseGeneralEigenSolver on GEP and CAP."""
+    h, s, op = chain_hs(
+        n=60,
+        partitions=(1, 1, 1),
+        overlap_hops=0,
+        non_orthogonal=non_orthogonal,
+    )
+    rhs = s if non_orthogonal else None
+    problem = HamiltonianOverlapProblem(h, rhs, cap_strength=cap_strength)
+    lhs_0, rhs_0 = problem.build(0, op)
+
+    shift = 1.65
+    n_modes = 6
+    si_solver = ShiftInvertEigenSolver(SuperLU, shift=shift, n_modes=n_modes, tol=1e-9)
+    vals_si, vecs_si = si_solver.solve(lhs_0, rhs_0)
+
+    ref_solver = DenseGeneralEigenSolver(
+        selector=NearestModesSelector(target_energy=shift, n_modes=n_modes)
+    )
+    vals_ref, _ = ref_solver.solve(lhs_0, rhs_0)
+
+    assert vals_si.shape == (n_modes,)
+    assert vecs_si.shape == (60, n_modes)
+
+    # Verify GEP residual ||lhs v - lam rhs v||_2.
+    lhs_d = lhs_0.toarray()
+    rhs_d = rhs_0.toarray() if rhs_0 is not None else xp.eye(60, dtype=lhs_d.dtype)
+    xp.testing.assert_allclose(
+        lhs_d @ vecs_si, (rhs_d @ vecs_si) * vals_si[None, :], atol=1e-7
+    )
+
+    # Verify closest eigenvalues match dense reference.
+    dist_si = xp.sort(xp.abs(vals_si - shift))
+    dist_ref = xp.sort(xp.abs(vals_ref - shift))
+    xp.testing.assert_allclose(dist_si, dist_ref, atol=1e-7)
+
+
+def test_shift_invert_indefinite_overlap_and_solver_instance():
+    """ShiftInvertEigenSolver handles indefinite S and a WFSolver instance."""
+    n = 50
+    h = sparse.diags(
+        [xp.full(n - 1, -1.0), xp.full(n, 2.0), xp.full(n - 1, -1.0)],
+        offsets=[-1, 0, 1],
+        format="csc",
+    )
+    s_diag = xp.full(n, 1.0)
+    s_diag[0] = -0.02
+    s_diag[-1] = -0.02
+    s = sparse.diags(
+        [xp.full(n - 1, 0.1), s_diag, xp.full(n - 1, 0.1)],
+        offsets=[-1, 0, 1],
+        format="csc",
+    )
+
+    shift = 1.5
+    n_modes = 5
+    si_solver = ShiftInvertEigenSolver(
+        SuperLU(), shift=shift, n_modes=n_modes, tol=1e-9
+    )
+    vals_si, vecs_si = si_solver.solve(h, s)
+
+    ref_solver = DenseGeneralEigenSolver(
+        selector=NearestModesSelector(target_energy=shift, n_modes=n_modes)
+    )
+    vals_ref, _ = ref_solver.solve(h, s)
+
+    xp.testing.assert_allclose(
+        h.toarray() @ vecs_si,
+        (s.toarray() @ vecs_si) * vals_si[None, :],
+        atol=1e-7,
+    )
+    xp.testing.assert_allclose(
+        xp.sort(xp.abs(vals_si - shift)),
+        xp.sort(xp.abs(vals_ref - shift)),
+        atol=1e-7,
+    )
