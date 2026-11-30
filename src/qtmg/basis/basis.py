@@ -36,6 +36,9 @@ from qtmg.basis.mode_selector import (
 )
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qttools import NDArray, sparse, xp
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,7 @@ def _call_solver(
     raise TypeError("eigensolver must be a LocalEigenSolver instance or a callable.")
 
 
+@profiler.profile(label="Basis: solve_local_eigenproblems", level="default")
 def solve_local_eigenproblems(
     overlapping: OverlappingPartition,
     eigenproblem: LocalEigenproblem | Callable,
@@ -201,6 +205,7 @@ def solve_local_eigenproblems(
     return LocalSpectrum(eigenvalues=eigenvalues, eigenvectors=eigenvectors)
 
 
+@profiler.profile(label="Basis: assemble_basis", level="default")
 def assemble_basis(
     overlapping: OverlappingPartition,
     spectrum: LocalSpectrum,

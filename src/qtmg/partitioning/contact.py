@@ -16,6 +16,9 @@ import numpy as np
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qttools import NDArray, xp
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 @dataclass(frozen=True, eq=False)
@@ -132,6 +135,7 @@ class ContactOrbitals:
         return len(self.contacts)
 
 
+@profiler.profile(label="Partitioning: find_contact_orbitals", level="default")
 def find_contact_orbitals(
     orbital_coordinates: NDArray,
     contacts: Sequence[Contact],

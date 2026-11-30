@@ -6,7 +6,10 @@ from collections.abc import Callable
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qttools import NDArray, sparse, xp
+from qttools.profiling import Profiler
 from qttools.wave_function_solver.solver import WFSolver
+
+profiler = Profiler()
 
 
 class SchwarzPreconditioner(sparse.linalg.LinearOperator):
@@ -77,6 +80,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self._solvers = [solver_factory() for _ in range(overlapping.n_domains)]
         self._submatrices: list | None = None
 
+    @profiler.profile(label="SchwarzPreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix) -> None:
         """Extract domain submatrices, add CAP, and factorize locally.
 
@@ -116,6 +120,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         self._submatrices = submatrices
 
+    @profiler.profile(label="SchwarzPreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
         if self._submatrices is None:
             raise RuntimeError(

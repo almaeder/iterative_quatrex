@@ -25,7 +25,10 @@ from qtmg.partitioning.contact import ContactOrbitals
 from qtmg.partitioning.core_partitioner import Partition, fractional_coordinates
 from qtmg.partitioning.overlap_addition import OverlappingPartition, _distance_to_core
 from qttools import NDArray, xp
+from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import get_host
+
+profiler = Profiler()
 
 
 class PartitionError(Exception):
@@ -501,6 +504,7 @@ def _check_contacts(
     ]
 
 
+@profiler.profile(label="Partitioning: verify_partition", level="default")
 def verify_partition(
     overlapping: OverlappingPartition,
     orbital_coordinates: NDArray,

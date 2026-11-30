@@ -16,6 +16,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from qttools import NDArray, xp
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,7 @@ def fractional_coordinates(
     return fractional
 
 
+@profiler.profile(label="Partitioning: partition_orbitals", level="default")
 def partition_orbitals(
     orbital_coordinates: NDArray,
     lattice_vectors: NDArray,

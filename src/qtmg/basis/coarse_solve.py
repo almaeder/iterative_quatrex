@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from qtmg.basis.basis import CoarseBasis
 from qttools import NDArray, sparse, xp
+from qttools.profiling import Profiler
 from qttools.wave_function_solver.solver import WFSolver
 
 if sparse.__name__ == "cupyx.scipy.sparse":
@@ -14,6 +15,8 @@ else:
     from scipy.sparse.linalg import LinearOperator
 
 _RESTRICTION_MODES = ("galerkin", "transpose", "least_squares")
+
+profiler = Profiler()
 
 
 class CoarsePreconditioner(LinearOperator):
@@ -144,6 +147,7 @@ class CoarsePreconditioner(LinearOperator):
         """Projected coarse operator :math:`A_c = R A P`, or ``None`` before preprocess."""
         return self._coarse_matrix
 
+    @profiler.profile(label="CoarsePreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix) -> None:
         """Projects :math:`A_c = R A P` and factorizes the coarse system.
 
@@ -165,26 +169,33 @@ class CoarsePreconditioner(LinearOperator):
             self._is_preprocessed = True
             return
 
-        a_csr = a.astype(self._dtype).tocsr()
+        with profiler.profile_range(
+            label="CoarsePreconditioner: project", level="default"
+        ):
+            a_csr = a.astype(self._dtype).tocsr()
 
-        if self._restriction_mode == "least_squares":
-            ap = (a_csr @ self._prolongation).tocsc()
-            self._restriction = ap.conj().T.tocsr()
-            a_c = (self._restriction @ ap).tocsc()
-        else:
-            assert self._restriction is not None
-            a_c = (self._restriction @ (a_csr @ self._prolongation)).tocsc()
+            if self._restriction_mode == "least_squares":
+                ap = (a_csr @ self._prolongation).tocsc()
+                self._restriction = ap.conj().T.tocsr()
+                a_c = (self._restriction @ ap).tocsc()
+            else:
+                assert self._restriction is not None
+                a_c = (self._restriction @ (a_csr @ self._prolongation)).tocsc()
 
         # Trigger fresh numerical factorization (reuse symbolic analysis if already run).
-        self._solver.solve(
-            a_c,
-            xp.zeros(self._n_coarse, dtype=self._dtype),
-            reuse_analysis=self._is_preprocessed,
-            reuse_factorization=False,
-        )
+        with profiler.profile_range(
+            label="CoarsePreconditioner: factorize", level="default"
+        ):
+            self._solver.solve(
+                a_c,
+                xp.zeros(self._n_coarse, dtype=self._dtype),
+                reuse_analysis=self._is_preprocessed,
+                reuse_factorization=False,
+            )
         self._coarse_matrix = a_c
         self._is_preprocessed = True
 
+    @profiler.profile(label="CoarsePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
         if not self._is_preprocessed or self._coarse_matrix is None:
             raise RuntimeError(

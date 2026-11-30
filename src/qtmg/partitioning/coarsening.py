@@ -21,6 +21,9 @@ from qtmg.partitioning.overlap_addition import (
     _partition_of_unity,
 )
 from qttools import NDArray, xp
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 def _validate_coarsening(
@@ -69,6 +72,7 @@ def fine_to_coarse_map(
     return xp.asarray(coarse_ids, dtype=xp.int64)
 
 
+@profiler.profile(label="Partitioning: coarsen_partition", level="default")
 def coarsen_partition(
     partition: Partition, coarsening: tuple[int, int, int]
 ) -> Partition:
@@ -148,6 +152,7 @@ def _merge_fine_overlap(
     return overlap_indices, overlap_distances
 
 
+@profiler.profile(label="Partitioning: coarsen_overlap", level="default")
 def coarsen_overlap(
     overlapping: OverlappingPartition,
     coarsening: tuple[int, int, int],

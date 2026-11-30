@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 
 from qttools import NDArray, sparse, xp
+from qttools.profiling import Profiler
 
 if sparse.__name__ == "cupyx.scipy.sparse":
     from cupyx.scipy.sparse.linalg import LinearOperator
@@ -12,6 +13,8 @@ else:
     from scipy.sparse.linalg import LinearOperator
 
 _TWO_LEVEL_MODES = ("vcycle", "multiplicative", "coarse_first", "additive")
+
+profiler = Profiler()
 
 
 def _validate_operators(
@@ -93,12 +96,14 @@ class AdditivePreconditioner(LinearOperator):
         self.operators = ops
         self.weights = resolved_weights
 
+    @profiler.profile(label="AdditivePreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix) -> None:
         """Preprocesses every unique component operator that defines ``preprocess``."""
         if a.shape != self.shape:
             raise ValueError(f"Expected matrix of shape {self.shape}, got {a.shape}.")
         _preprocess_unique(self.operators, a)
 
+    @profiler.profile(label="AdditivePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
         x = xp.asarray(x, dtype=self.dtype)
         y = xp.zeros(x.shape, dtype=self.dtype)
@@ -159,6 +164,7 @@ class MultiplicativePreconditioner(LinearOperator):
         self.operators = ops
         self._a: sparse.spmatrix | LinearOperator | None = None
 
+    @profiler.profile(label="MultiplicativePreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix | LinearOperator) -> None:
         """Stores the system matrix ``a`` and preprocesses unique stage operators."""
         if a.shape != self.shape:
@@ -166,6 +172,7 @@ class MultiplicativePreconditioner(LinearOperator):
         self._a = a
         _preprocess_unique(self.operators, a)
 
+    @profiler.profile(label="MultiplicativePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
         if self._a is None:
             raise RuntimeError(
