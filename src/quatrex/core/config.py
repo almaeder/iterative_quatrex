@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 import warnings
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numba as nb
 import numpy as np
@@ -524,27 +524,20 @@ class SolverConfig(BaseModel):
     # TODO: The config for `wf` and `negf` should be separated.
     direct_solver: Literal[
         "superlu",
-        "mumps",
         "cudss",
-        "pardiso",
-        "thomas",
         "petsc",
-        "mock",
+        "thomas",
         "auto",
     ] = "auto"
     """The direct solver to use in `wf` simulations.
 
     If set to `"auto"`, the solver is automatically chosen based on the
-    matrix type and the available direct solver libraries.
+    active backend and available direct solver libraries (cuDSS on GPU,
+    PETSc for distributed CPU, SuperLU as fallback).
 
     In runs with [`low_rank_obc`](qtbm#low_rank_obc) = true, the system
     matrix will be Hermitian or even real and symmetric in gamma-only
-    simulations. In those cases, libraries that can exploit the symmetry
-    are preferred, i.e., cuDSS on GPU and PARDISO on CPU.
-
-    On GPU, SuperLU is the only fallback option if cuDSS is not
-    available. On CPU, if PARDISO is not available, the fallback options
-    are MUMPS and then SuperLU.
+    simulations.
 
     The Thomas solver involves a straight-forward tiling of the system
     matrix into blocks without reordering. It is therefore important
@@ -597,7 +590,6 @@ class SolverConfig(BaseModel):
                 self.petsc_options["pc_factor_mat_solver_type"] = "superlu_dist"
 
         return self
-
 
 class OBCConfig(BaseModel):
     r"""Options for open-boundary conditions (OBCs).

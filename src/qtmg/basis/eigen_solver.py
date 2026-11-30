@@ -433,22 +433,19 @@ class ShiftInvertEigenSolver(LocalEigenSolver):
         if not isinstance(wf_solver, WFSolver):
             raise TypeError("solver factory must return a WFSolver instance.")
 
-        # Trigger fresh symbolic analysis and numerical factorization for this domain.
-        wf_solver.solve(
-            m_sigma,
-            xp.zeros(n_k, dtype=work_dtype),
-            reuse_analysis=False,
-            reuse_factorization=False,
-        )
+        fmt = wf_solver.preferred_format
+        m_sigma = m_sigma.asformat(fmt)
+        if fmt == "csr":
+            m_sigma.indptr = m_sigma.indptr.astype(xp.int32, copy=False)
+            m_sigma.indices = m_sigma.indices.astype(xp.int32, copy=False)
+
+        # Perform symbolic analysis and numerical factorization for this domain.
+        wf_solver.analyze(m_sigma)
+        wf_solver.factorize(m_sigma)
 
         def apply_op(v: NDArray) -> NDArray:
             rhs_v = rhs_c @ v if rhs_c is not None else v
-            return wf_solver.solve(
-                m_sigma,
-                rhs_v,
-                reuse_analysis=True,
-                reuse_factorization=True,
-            )
+            return wf_solver.solve(rhs_v)
 
         ncv = (
             self.ncv

@@ -196,16 +196,18 @@ class CoarsePreconditioner(LinearOperator):
                     a_c_dense[:, j0:j1] = self._restriction @ ap_chunk
                 a_c = sparse.csc_matrix(a_c_dense)
 
-        # Trigger fresh numerical factorization (reuse symbolic analysis if already run).
+        # Analyze and factorize the projected coarse matrix.
+        fmt = self._solver.preferred_format
+        a_c_solver = a_c.asformat(fmt)
+        if fmt == "csr":
+            a_c_solver.indptr = a_c_solver.indptr.astype(xp.int32, copy=False)
+            a_c_solver.indices = a_c_solver.indices.astype(xp.int32, copy=False)
+
         with profiler.profile_range(
             label="CoarsePreconditioner: factorize", level="default"
         ):
-            self._solver.solve(
-                a_c,
-                xp.zeros(self._n_coarse, dtype=self._dtype),
-                reuse_analysis=self._is_preprocessed,
-                reuse_factorization=False,
-            )
+            self._solver.analyze(a_c_solver)
+            self._solver.factorize(a_c_solver)
         self._coarse_matrix = a_c
         self._is_preprocessed = True
 
@@ -224,12 +226,7 @@ class CoarsePreconditioner(LinearOperator):
         assert self._restriction is not None
         x_2d = x[:, None] if is_1d else x
         r_c = self._restriction @ x_2d
-        y_c = self._solver.solve(
-            self._coarse_matrix,
-            r_c,
-            reuse_analysis=True,
-            reuse_factorization=True,
-        )
+        y_c = self._solver.solve(r_c)
         if y_c.ndim == 1:
             y_c = y_c[:, None]
         y = self._prolongation @ y_c
