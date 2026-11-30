@@ -203,62 +203,69 @@ class BlockGMRES:
                 converged_inner = False
 
                 for j in range(m_restart):
-                    steps_done = j + 1
-                    v_j = v_basis[j]
-
                     with profiler.profile_range(
-                        label="BlockGMRES: apply_op", level="debug"
+                        label=f"BlockGMRES: Iteration {j}", level="debug"
                     ):
-                        if self.precond_side == "right" and m_op is not None:
-                            w = _apply_op(a, _apply_op(m_op, v_j))
-                        elif self.precond_side == "left" and m_op is not None:
-                            w = _apply_op(m_op, _apply_op(a, v_j))
-                        else:
-                            w = _apply_op(a, v_j)
+                        steps_done = j + 1
+                        v_j = v_basis[j]
 
-                    # Double Modified Gram-Schmidt for orthogonality stability.
-                    with profiler.profile_range(
-                        label="BlockGMRES: orthogonalize", level="debug"
-                    ):
-                        for _ in range(2):
-                            for i in range(j + 1):
-                                h_ij = v_basis[i].conj().T @ w
-                                h_mat[i * p : (i + 1) * p, j * p : (j + 1) * p] += h_ij
-                                w = w - v_basis[i] @ h_ij
+                        with profiler.profile_range(
+                            label="BlockGMRES: apply_op", level="debug"
+                        ):
+                            if self.precond_side == "right" and m_op is not None:
+                                w = _apply_op(a, _apply_op(m_op, v_j))
+                            elif self.precond_side == "left" and m_op is not None:
+                                w = _apply_op(m_op, _apply_op(a, v_j))
+                            else:
+                                w = _apply_op(a, v_j)
 
-                        q_next, h_next = xp.linalg.qr(w, mode="reduced")
-                        h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = h_next
-                        v_basis[j + 1] = q_next
+                        # Double Modified Gram-Schmidt for orthogonality stability.
+                        with profiler.profile_range(
+                            label="BlockGMRES: orthogonalize", level="debug"
+                        ):
+                            for _ in range(2):
+                                for i in range(j + 1):
+                                    h_ij = v_basis[i].conj().T @ w
+                                    h_mat[
+                                        i * p : (i + 1) * p, j * p : (j + 1) * p
+                                    ] += h_ij
+                                    w = w - v_basis[i] @ h_ij
 
-                    with profiler.profile_range(
-                        label="BlockGMRES: lstsq", level="debug"
-                    ):
-                        h_sub = h_mat[: (j + 2) * p, : (j + 1) * p]
-                        rhs_sub = rhs_h[: (j + 2) * p, :]
-                        y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
-
-                    est_r_norms = xp.linalg.norm(rhs_sub - h_sub @ y, axis=0)
-
-                    if self.debug:
-                        for col in range(p):
-                            col_histories[col].append(float(est_r_norms[col]))
-
-                    if callback is not None:
-                        if callback_type == "pr_norm":
-                            callback(float(xp.linalg.norm(est_r_norms)))
-                        else:
-                            x_tmp = _reconstruct_solution(
-                                x_chunk,
-                                v_basis[:steps_done],
-                                y,
-                                m_op,
-                                self.precond_side,
+                            q_next, h_next = xp.linalg.qr(w, mode="reduced")
+                            h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = (
+                                h_next
                             )
-                            callback(x_tmp[:, 0] if p == 1 else x_tmp)
+                            v_basis[j + 1] = q_next
 
-                    if bool(xp.all(est_r_norms <= tol)):
-                        converged_inner = True
-                        break
+                        with profiler.profile_range(
+                            label="BlockGMRES: lstsq", level="debug"
+                        ):
+                            h_sub = h_mat[: (j + 2) * p, : (j + 1) * p]
+                            rhs_sub = rhs_h[: (j + 2) * p, :]
+                            y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+
+                        est_r_norms = xp.linalg.norm(rhs_sub - h_sub @ y, axis=0)
+
+                        if self.debug:
+                            for col in range(p):
+                                col_histories[col].append(float(est_r_norms[col]))
+
+                        if callback is not None:
+                            if callback_type == "pr_norm":
+                                callback(float(xp.linalg.norm(est_r_norms)))
+                            else:
+                                x_tmp = _reconstruct_solution(
+                                    x_chunk,
+                                    v_basis[:steps_done],
+                                    y,
+                                    m_op,
+                                    self.precond_side,
+                                )
+                                callback(x_tmp[:, 0] if p == 1 else x_tmp)
+
+                        if bool(xp.all(est_r_norms <= tol)):
+                            converged_inner = True
+                            break
 
                 x_chunk = _reconstruct_solution(
                     x_chunk, v_basis[:steps_done], y, m_op, self.precond_side
