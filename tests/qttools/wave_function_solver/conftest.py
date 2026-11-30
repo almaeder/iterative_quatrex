@@ -1,19 +1,12 @@
 # Copyright (c) 2024-2026 ETH Zurich and the authors of the qttools package.
+
 import importlib.util
 from dataclasses import dataclass, field
 
 import pytest
 
 from qttools import xp
-from qttools.wave_function_solver import (
-    MUMPS,
-    PARDISO,
-    PETSc,
-    SuperLU,
-    Thomas,
-    WFSolver,
-    cuDSS,
-)
+from qttools.wave_function_solver import PETSc, SuperLU, Thomas, WFSolver, cuDSS
 
 NUM_ROWS = [
     pytest.param(27, id="27-rows"),
@@ -37,80 +30,33 @@ def m(request: pytest.FixtureRequest) -> int:
     return request.param
 
 
-mumps_available = importlib.util.find_spec("mumps") is not None
 nvmath_available = importlib.util.find_spec("nvmath") is not None
-pardiso_available = importlib.util.find_spec("pydiso") is not None
 petsc_available = importlib.util.find_spec("petsc4py") is not None
 
 
 @dataclass(frozen=True)
 class WFSolverSpec:
     solver_type: type[WFSolver]
-    sparse_format: str
     order: str = "C"
     solver_options: dict[str, object] = field(default_factory=dict)
     use_banded: bool = False
-    supports_reuse_analysis: bool = False
-    supports_reuse_factorization: bool = False
-    factorization_needs_analysis: bool = False
-    supports_symmetric: bool = False
-    supports_hermitian: bool = False
-    supports_distributed: bool = False
-    solve_kwargs: dict[str, object] = field(default_factory=dict)
+    supports_symmetric_upper: bool = False
+    supports_hermitian_upper: bool = False
 
 
 SOLVER_SPECS = [
     pytest.param(
         WFSolverSpec(
             solver_type=SuperLU,
-            sparse_format="csc",
-            supports_reuse_factorization=True,
         ),
         id="superlu",
     ),
     pytest.param(
         WFSolverSpec(
-            solver_type=MUMPS,
-            sparse_format="coo",
-            supports_reuse_analysis=True,
-            supports_reuse_factorization=True,
-            factorization_needs_analysis=True,
-        ),
-        id="mumps",
-        marks=[
-            pytest.mark.skipif(
-                not mumps_available, reason="Requires python-mumps package"
-            ),
-            pytest.mark.skipif(xp.__name__ != "numpy", reason="Requires numpy backend"),
-        ],
-    ),
-    pytest.param(
-        WFSolverSpec(
-            solver_type=PARDISO,
-            sparse_format="csr",
-            supports_reuse_analysis=True,
-            supports_reuse_factorization=True,
-            factorization_needs_analysis=True,
-            supports_symmetric=True,
-            supports_hermitian=True,
-        ),
-        id="pardiso",
-        marks=[
-            pytest.mark.skipif(not pardiso_available, reason="Requires pydiso package"),
-            pytest.mark.skipif(xp.__name__ != "numpy", reason="Requires numpy backend"),
-        ],
-    ),
-    pytest.param(
-        WFSolverSpec(
             solver_type=cuDSS,
-            sparse_format="csr",
             order="F",
-            supports_reuse_analysis=True,
-            supports_reuse_factorization=True,
-            factorization_needs_analysis=True,
-            supports_symmetric=True,
-            supports_hermitian=True,
-            supports_distributed=True,
+            supports_symmetric_upper=True,
+            supports_hermitian_upper=True,
         ),
         id="cudss",
         marks=[
@@ -123,7 +69,6 @@ SOLVER_SPECS = [
     pytest.param(
         WFSolverSpec(
             solver_type=PETSc,
-            sparse_format="csr",
             order="F",
             solver_options={
                 "petsc_options": {
@@ -132,18 +77,10 @@ SOLVER_SPECS = [
                     "pc_factor_mat_solver_type": "superlu_dist",
                 }
             },
-            supports_reuse_analysis=False,
-            supports_reuse_factorization=False,
-            factorization_needs_analysis=False,
-            # NOTE: Not the most comprehensive test for PETSc, since it
-            # can handle real *or* complex matrices, just not both
-            # within the same build. Assuming here that the scalar type
-            # is complex, so we only test for complex support.
-            supports_symmetric=False,
-            # NOTE: superlu_dist does not support Hermitian matrices, so
-            # we cannot test for that here.
-            supports_hermitian=False,
-            supports_distributed=True,
+            # NOTE: PETSc supports real *or* complex per build (assumed complex
+            # here), and superlu_dist does not support Hermitian matrices.
+            supports_symmetric_upper=False,
+            supports_hermitian_upper=False,
         ),
         id="petsc",
         marks=[
@@ -153,12 +90,9 @@ SOLVER_SPECS = [
     pytest.param(
         WFSolverSpec(
             solver_type=Thomas,
-            sparse_format="csr",
             use_banded=True,
-            supports_reuse_analysis=True,
-            supports_symmetric=True,
-            supports_hermitian=True,
-            solve_kwargs={"overwrite_b": False},
+            supports_symmetric_upper=True,
+            supports_hermitian_upper=True,
         ),
         id="thomas",
     ),

@@ -100,22 +100,23 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 submatrices.append(None)
                 continue
 
-            a_k = a_csr[idx, :][:, idx].astype(self.dtype).tocsc()
+            solver = self._solvers[k]
+            fmt = solver.preferred_format
+            a_k = a_csr[idx, :][:, idx].astype(self.dtype).asformat(fmt)
             if self.cap_strength != 0.0:
                 cap = sparse.diags(
                     1j * self.cap_strength * self._cap_ramps[k],
-                    format="csc",
+                    format=fmt,
                     dtype=self.dtype,
                 )
-                a_k = a_k + cap
+                a_k = (a_k + cap).asformat(fmt)
 
-            # Trigger local factorization without a separate factorize() API on WFSolver.
-            self._solvers[k].solve(
-                a_k,
-                xp.zeros(idx.size, dtype=self.dtype),
-                reuse_analysis=True,
-                reuse_factorization=True,
-            )
+            if fmt == "csr":
+                a_k.indptr = a_k.indptr.astype(xp.int32, copy=False)
+                a_k.indices = a_k.indices.astype(xp.int32, copy=False)
+
+            solver.analyze(a_k)
+            solver.factorize(a_k)
             submatrices.append(a_k)
 
         self._submatrices = submatrices
@@ -133,16 +134,10 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         y = xp.zeros(x_2d.shape, dtype=self.dtype)
 
         for k, idx in enumerate(self.overlapping.indices):
-            a_k = self._submatrices[k]
-            if a_k is None:
+            if self._submatrices[k] is None:
                 continue
 
-            z_k = self._solvers[k].solve(
-                a_k,
-                x_2d[idx],
-                reuse_analysis=True,
-                reuse_factorization=True,
-            )
+            z_k = self._solvers[k].solve(x_2d[idx])
             if z_k.ndim == 1:
                 z_k = z_k[:, None]
 

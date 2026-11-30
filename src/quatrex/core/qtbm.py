@@ -15,18 +15,9 @@ from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool
 from qttools.utils.memory_utils import print_memory_usage
 from qttools.utils.mpi_utils import get_local_slice
-from qttools.wave_function_solver import (
-    MUMPS,
-    PARDISO,
-    SuperLU,
-    Thomas,
-    WFSolver,
-    auto_select_solver,
-    cuDSS,
-    preferred_sparse_format,
-)
+from qttools.wave_function_solver import WFSolver, configure_solver
 from quatrex.contact.qtbm import OBCResult, QTBMContact
-from quatrex.core.config import QuatrexConfig, SolverConfig
+from quatrex.core.config import QuatrexConfig
 from quatrex.core.constants import e, h
 from quatrex.core.statistics import fermi_dirac
 from quatrex.core.transport import TransportSolver
@@ -158,68 +149,34 @@ class QTBM(TransportSolver):
                         "REAL SYSTEM MATRIX OPTIMIZATION ENABLED: "
                         "Using real arithmetic for the system matrix and solvers."
                     )
-                self.system_matrix_type = "real_symmetric_indefinite"
+                self.system_matrix_dtype = xp.dtype("float64")
+                self.system_matrix_property = "symmetric_indefinite"
 
             else:
-                self.system_matrix_type = "complex_hermitian_indefinite"
+                self.system_matrix_dtype = xp.dtype("complex128")
+                self.system_matrix_property = "hermitian_indefinite"
 
         else:
             self.system_matrix_view = "full"
-            self.system_matrix_type = "complex_nonsymmetric"
+            self.system_matrix_dtype = xp.dtype("complex128")
+            self.system_matrix_property = "general"
 
-        self.solver = self._configure_solver(
-            self.config.electron.solver,
-            matrix_type=self.system_matrix_type,
+        self.system_matrix_is_real = self.system_matrix_dtype == xp.dtype("float64")
+
+        solver_options = {}
+        if self.config.electron.solver.petsc_options is not None:
+            solver_options["petsc_options"] = self.config.electron.solver.petsc_options
+
+        self.solver: WFSolver = configure_solver(
+            self.config.electron.solver.direct_solver,
+            matrix_dtype=self.system_matrix_dtype,
+            matrix_property=self.system_matrix_property,
             matrix_view=self.system_matrix_view,
+            solver_options=solver_options,
         )
-
-        # TODO Preferred_matrix_type is not used at the moment
-        self.matrix_type = preferred_sparse_format[
-            self.config.electron.solver.direct_solver
-        ]
 
         self._allocate_system_matrix()
         free_mempool()
-
-    @staticmethod
-    def _configure_solver(
-        solver_config: SolverConfig,
-        matrix_type: str,
-        matrix_view: str,
-    ) -> WFSolver:
-        """Configures the wavefunction solver based on the config.
-
-        Parameters
-        ----------
-        solver_config : SolverConfig
-            The solver configuration containing solver type and options.
-        matrix_type : str
-            The type of the system matrix, describing properties like
-            symmetry and definiteness.
-        matrix_view : str
-            The view of the system matrix sparsity, indicating which part
-            of the matrix to use for symmetric matrices.
-
-        Returns
-        -------
-        WFSolver
-            The configured wavefunction solver instance.
-
-        """
-        if solver_config.direct_solver == "mumps":
-            return MUMPS(matrix_type=matrix_type, matrix_view=matrix_view)
-        if solver_config.direct_solver == "superlu":
-            return SuperLU(matrix_type=matrix_type, matrix_view=matrix_view)
-        if solver_config.direct_solver == "cudss":
-            return cuDSS(matrix_type=matrix_type, matrix_view=matrix_view)
-        if solver_config.direct_solver == "pardiso":
-            return PARDISO(matrix_type=matrix_type, matrix_view=matrix_view)
-        if solver_config.direct_solver == "thomas":
-            return Thomas(matrix_type=matrix_type, matrix_view=matrix_view)
-        if solver_config.direct_solver == "auto":
-            return auto_select_solver(matrix_type=matrix_type, matrix_view=matrix_view)
-
-        raise ValueError(f"Unknown solver: {solver_config.direct_solver}")
 
     # TODO: Investigate performance of the system matrix allocation
     @profiler.profile("QTBM: Allocate system matrix", level="debug")
@@ -320,7 +277,7 @@ class QTBM(TransportSolver):
         concatenated_indices[:, 1] = concatenated_indices_M % size
 
         # Allocate system matrix
-        if "real" in self.system_matrix_type:
+        if self.system_matrix_is_real:
             data = xp.zeros_like(concatenated_indices[:, 0], dtype=xp.float64)
         else:
             data = xp.zeros_like(concatenated_indices[:, 0], dtype=xp.complex128)
@@ -461,7 +418,7 @@ class QTBM(TransportSolver):
 
         # If system matrix is real, convert the RHS to real with twice
         # the number of columns
-        if "real" in self.system_matrix_type:
+        if self.system_matrix_is_real:
             rhs = xp.ascontiguousarray(rhs)
             rhs = rhs.view(np.float64)
             rhs = xp.asfortranarray(rhs)
@@ -738,7 +695,7 @@ class QTBM(TransportSolver):
             ]
         )
 
-        if "real" in self.system_matrix_type:
+        if self.system_matrix_is_real:
             phi = xp.ascontiguousarray(phi)
             phi = phi.view(xp.complex128)
             phi = xp.asfortranarray(phi)
@@ -977,7 +934,7 @@ class QTBM(TransportSolver):
                 ) @ phi_cont
             # CHECK SPILL OVER ERROR (DEBUG)
             error = contact.get_coupling_matrix(self.system_matrix) @ phi_cont
-            if "real" in self.system_matrix_type:
+            if self.system_matrix_is_real:
                 # For real system matrix, we need to convert phi to real
                 # before multiplying with the system matrix, and then
                 # convert back to complex
@@ -999,7 +956,7 @@ class QTBM(TransportSolver):
                     contact.get_coupling_matrix(self.system_matrix, transpose=True)
                     @ phi_cont
                 )
-                if "real" in self.system_matrix_type:
+                if self.system_matrix_is_real:
                     # For real system matrix, we need to convert phi to
                     # real before multiplying with the system matrix,
                     # and then convert back to complex
@@ -1398,12 +1355,17 @@ class QTBM(TransportSolver):
                             )
 
                         # Solve for the wavefunction
-                        phi = self.solver.solve(
-                            self.system_matrix,
-                            rhs,
-                            reuse_analysis=True,
-                            reuse_factorization=False,
+                        system_matrix = (
+                            self.system_matrix
+                            if self.solver.preferred_format == "csr"
+                            else self.system_matrix.asformat(
+                                self.solver.preferred_format
+                            )
                         )
+                        if not self.solver.is_analyzed:
+                            self.solver.analyze(system_matrix)
+                        self.solver.factorize(system_matrix)
+                        phi = self.solver.solve(rhs)
 
                         if self.config.qtbm.low_rank_obc:
                             phi = self._recover_full_rank_wavefunction(
