@@ -279,3 +279,34 @@ def test_invalid_arguments():
     coarse = CoarsePreconditioner(basis, SuperLU)
     with pytest.raises(ValueError, match="shape"):
         coarse.preprocess(a[:4, :4])
+
+
+@pytest.mark.parametrize("restriction", ["galerkin", "transpose", "least_squares"])
+def test_chunked_projection_matches_dense_reference(restriction: str):
+    """Chunked SpMM projection matches exact dense R A P when n_coarse > chunk size."""
+    n = 120
+    n_coarse = 80
+    rng = np.random.default_rng(7)
+    a_dense = xp.asarray(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    a = sparse.csr_matrix(a_dense)
+    p_dense = xp.asarray(
+        rng.standard_normal((n, n_coarse)) + 1j * rng.standard_normal((n, n_coarse))
+    )
+    p_mat = sparse.csc_matrix(p_dense)
+
+    coarse = CoarsePreconditioner(p_mat, SuperLU, restriction=restriction)
+    coarse.preprocess(a)
+
+    assert coarse.coarse_matrix is not None
+    ap_ref = a_dense @ p_dense
+    if restriction == "galerkin":
+        r_ref = p_dense.conj().T
+    elif restriction == "transpose":
+        r_ref = p_dense.T
+    else:
+        r_ref = ap_ref.conj().T
+
+    ac_ref = r_ref @ ap_ref
+    xp.testing.assert_allclose(coarse.coarse_matrix.toarray(), ac_ref, atol=1e-10)
+    assert coarse.restriction is not None
+    xp.testing.assert_allclose(coarse.restriction.toarray(), r_ref, atol=1e-10)

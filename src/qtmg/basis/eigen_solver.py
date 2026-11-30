@@ -8,6 +8,9 @@ from collections.abc import Callable
 from qtmg.basis.mode_selector import ModeSelector, filter_eigenpairs, validate_selector
 from qttools import NDArray, sparse, xp
 from qttools.kernels import linalg
+from qttools.profiling import Profiler
+
+profiler = Profiler()
 
 
 class LocalEigenSolver(ABC):
@@ -178,11 +181,12 @@ class DenseGeneralEigenSolver(LocalEigenSolver):
         if compute_module in ("numpy", "nvmath") and not xp.iscomplexobj(a_eff):
             a_eff = a_eff.astype(xp.complex128, copy=False)
 
-        vals, vecs = linalg.eig(
-            a_eff,
-            compute_module=compute_module,
-            output_module=xp.__name__,
-        )
+        with profiler.profile_range("DenseGeneralEigenSolver: Eig", level="debug"):
+            vals, vecs = linalg.eig(
+                a_eff,
+                compute_module=compute_module,
+                output_module=xp.__name__,
+            )
         del a_eff
 
         if self.selector is not None:

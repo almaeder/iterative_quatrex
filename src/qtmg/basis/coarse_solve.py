@@ -15,6 +15,8 @@ else:
     from scipy.sparse.linalg import LinearOperator
 
 _RESTRICTION_MODES = ("galerkin", "transpose", "least_squares")
+# Bound dense buffer size during SpMM projection and avoid cupyx SpGEMM silent failures on large nnz.
+_PROJECTION_CHUNK_SIZE = 64
 
 profiler = Profiler()
 
@@ -175,12 +177,24 @@ class CoarsePreconditioner(LinearOperator):
             a_csr = a.astype(self._dtype).tocsr()
 
             if self._restriction_mode == "least_squares":
-                ap = (a_csr @ self._prolongation).tocsc()
-                self._restriction = ap.conj().T.tocsr()
-                a_c = (self._restriction @ ap).tocsc()
+                ap_dense = xp.empty((self.shape[0], self._n_coarse), dtype=self._dtype)
+                for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
+                    j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
+                    p_chunk = self._prolongation[:, j0:j1].toarray()
+                    ap_dense[:, j0:j1] = a_csr @ p_chunk
+                self._restriction = sparse.csr_matrix(ap_dense.conj().T)
+                a_c = sparse.csc_matrix(ap_dense.conj().T @ ap_dense)
             else:
                 assert self._restriction is not None
-                a_c = (self._restriction @ (a_csr @ self._prolongation)).tocsc()
+                a_c_dense = xp.empty(
+                    (self._n_coarse, self._n_coarse), dtype=self._dtype
+                )
+                for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
+                    j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
+                    p_chunk = self._prolongation[:, j0:j1].toarray()
+                    ap_chunk = a_csr @ p_chunk
+                    a_c_dense[:, j0:j1] = self._restriction @ ap_chunk
+                a_c = sparse.csc_matrix(a_c_dense)
 
         # Trigger fresh numerical factorization (reuse symbolic analysis if already run).
         with profiler.profile_range(
