@@ -330,6 +330,12 @@ class QTBM(TransportSolver):
                 "System matrix is not in canonical format after allocation."
             )
 
+        # Cache diagonal data indices so diagonal corrections stay in-place
+        # without reallocating indptr/indices (required by cuDSS analysis reuse).
+        diag_mask = concatenated_indices[:, 0] == concatenated_indices[:, 1]
+        self._diag_data_indices = xp.flatnonzero(diag_mask)
+        self._diag_rows = concatenated_indices[diag_mask, 0]
+
     def _get_obc_result_info(
         self, obc_results: dict[QTBMContact, OBCResult], energy_ind: int
     ):
@@ -477,8 +483,8 @@ class QTBM(TransportSolver):
                     k_phase.conj(),
                     True,
                 )
-                self.system_matrix.setdiag(
-                    self.system_matrix.diagonal() - m_r.diagonal() * k_phase
+                self.system_matrix.data[self._diag_data_indices] -= (
+                    m_r.diagonal()[self._diag_rows] * k_phase
                 )
 
     def _add_sigma_obc_to_system_matrix(
