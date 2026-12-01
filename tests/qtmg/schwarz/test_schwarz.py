@@ -208,3 +208,20 @@ def test_invalid_arguments():
     precond = SchwarzPreconditioner(op, SuperLU)
     with pytest.raises(ValueError, match="shape"):
         precond.preprocess(a[:3, :3])
+
+
+def test_close_and_context_manager():
+    """Closing the preconditioner releases submatrices and resets solvers."""
+    _, _, a, op = _chain_system(n=6, partitions=(2, 1, 1), overlap_hops=1)
+    b = xp.ones(6, dtype=xp.complex128)
+
+    with SchwarzPreconditioner(op, SuperLU, cap_strength=0.5) as precond:
+        precond.preprocess(a)
+        y = precond @ b
+        assert y.shape == b.shape
+        assert precond._submatrices is not None
+
+    assert precond._submatrices is None
+    assert all(not solver.is_factorized for solver in precond._solvers)
+    with pytest.raises(RuntimeError, match="preprocessed"):
+        _ = precond @ b

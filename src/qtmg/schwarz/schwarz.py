@@ -3,6 +3,7 @@
 """Single-level overlapping Schwarz preconditioner with quadratic CAP."""
 
 from collections.abc import Callable
+from typing import Self
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qttools import NDArray, sparse, xp
@@ -102,7 +103,9 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
             solver = self._solvers[k]
             fmt = solver.preferred_format
-            a_k = a_csr[idx, :][:, idx].astype(self.dtype).asformat(fmt)
+            a_rows = a_csr[idx, :]
+            a_k = a_rows[:, idx].astype(self.dtype, copy=False).asformat(fmt)
+            del a_rows
             if self.cap_strength != 0.0:
                 cap = sparse.diags(
                     1j * self.cap_strength * self._cap_ramps[k],
@@ -110,6 +113,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                     dtype=self.dtype,
                 )
                 a_k = (a_k + cap).asformat(fmt)
+                del cap
 
             if fmt == "csr":
                 a_k.indptr = a_k.indptr.astype(xp.int32, copy=False)
@@ -119,6 +123,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             solver.factorize(a_k)
             submatrices.append(a_k)
 
+        del a_csr
         self._submatrices = submatrices
 
     @profiler.profile(label="SchwarzPreconditioner: apply", level="debug")
@@ -149,6 +154,18 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 y[idx] += self.overlapping.weights[k][:, None] * z_k
 
         return y[:, 0] if is_1d else y
+
+    def close(self) -> None:
+        """Releases all subdomain solver resources and cached submatrices."""
+        for solver in self._solvers:
+            solver.close()
+        self._submatrices = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _matvec(self, x: NDArray) -> NDArray:
         return self._apply(x)
