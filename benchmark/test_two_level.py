@@ -2,18 +2,24 @@
 
 """Benchmark two-level Overlapping Schwarz + Hk-GenEO Coarse + Block GMRES."""
 
-import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 
-# Ensure sibling generate.py in tmp/ is importable regardless of cwd.
+# Ensure sibling benchmark modules are importable regardless of cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import generate
+
+from common import (
+    build_verified_partition,
+    default_solver_factory,
+    load_and_stage_device,
+    plot_sweep_results,
+    solve_energy_point,
+    to_device_sparse,
+)
 
 from qtmg.basis import (
     BasisBuilder,
@@ -22,370 +28,198 @@ from qtmg.basis import (
     NearestModesSelector,
     ShiftInvertEigenSolver,
 )
-from qtmg.gmres.gmres import gmres
-from qtmg.partitioning.core_partitioner import partition_orbitals
-from qtmg.partitioning.overlap_addition import add_overlap
-from qtmg.partitioning.verification import verify_partition
-from qtmg.partitioning.visualization import plot_overlapping_partition
 from qtmg.pipelines import two_level_preconditioner
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
 from qttools import xp
-from qttools.utils.gpu_utils import get_host
+from qttools.utils.gpu_utils import free_mempool
 from qttools.wave_function_solver.solver import WFSolver
-from quatrex.core.config import parse_config, setup_context
-
-if xp.__name__ == "cupy":
-    from cupyx.scipy.linalg import lu_factor as _lu_factor
-    from cupyx.scipy.linalg import lu_solve as _lu_solve
-else:
-    from scipy.linalg import lu_factor as _lu_factor
-    from scipy.linalg import lu_solve as _lu_solve
-from qttools.profiling import Profiler
-
-
-class _DenseLUSolver(WFSolver):
-    """Dense LU solver with factorization caching when reuse_factorization=True."""
-
-    def __init__(self) -> None:
-        self._lu = None
-
-    def solve(
-        self,
-        a,
-        b,
-        reuse_analysis: bool = False,
-        reuse_factorization: bool = False,
-    ):
-        del reuse_analysis
-        if not reuse_factorization or self._lu is None:
-            self._lu = _lu_factor(a.toarray())
-        return _lu_solve(self._lu, b)
-
-
-def _expand_lattice(device, config) -> np.ndarray:
-    """Returns the lattice vectors spanning the full partitioned device cell."""
-    lattice_vectors = np.array(device.lattice_vectors, dtype=float)
-    if config.device.construct_from_unit_cell:
-        transport_ind = "abc".index(config.device.transport_direction)
-        lattice_vectors[:, transport_ind] *= (
-            config.device.num_transport_cells
-            * config.device.neighbor_cell_cutoff[transport_ind]
-        )
-    return lattice_vectors
-
-
-def _read_periodicity(config) -> tuple[bool, bool, bool]:
-    """Reads periodic boundary conditions from structure.xyz if available."""
-    structure_file = config.input_dir / "structure.xyz"
-    if not structure_file.exists():
-        return (False, False, False)
-
-    with open(structure_file, "r", encoding="utf-8") as f:
-        f.readline()  # Skip atom count.
-        header = f.readline()
-
-    match = re.search(r'pbc="([^"]+)"', header)
-    if match is None:
-        return (False, False, False)
-
-    pbc = tuple(val.upper() in ("T", "TRUE", "1") for val in match.group(1).split())
-    if len(pbc) != 3:
-        raise ValueError(f"Expected 3 pbc entries in {structure_file}, got {len(pbc)}.")
-    return pbc
-
-
-def _infer_partitions(
-    lattice_vectors: np.ndarray,
-    domain_size: float,
-    transport_direction: int = 0,
-) -> tuple[int, int, int]:
-    """Infers a 1D transport-axis partition count from target domain length."""
-    length = float(np.linalg.norm(lattice_vectors[transport_direction]))
-    n_splits = max(1, round(length / domain_size))
-    partitions = [1, 1, 1]
-    partitions[transport_direction] = n_splits
-    return (partitions[0], partitions[1], partitions[2])
 
 
 def run_benchmark(
     device_dir: Path,
-    energies: list[float],
+    energies: Sequence[float],
     overlap_distances: Sequence[float],
     domain_sizes: Sequence[float],
     cap_strengths: Sequence[float],
     n_modes_list: Sequence[int],
     *,
+    chunk_sizes: Sequence[int | None] = (None,),
     coarse_n_modes: int | None = None,
     restrictions: Sequence[str] = ("galerkin",),
     two_level_modes: Sequence[str] = ("vcycle",),
+    solver_factory: Callable[[], WFSolver] | None = None,
     rtol: float = 1e-6,
     restart: int = 100,
     maxiter: int = 100,
+    log_memory: bool = False,
 ) -> None:
     """Runs the two-level Schwarz + Hk-GenEO Coarse + Block GMRES benchmark."""
-    config_path = (
-        device_dir / "quatrex_config.toml" if device_dir.is_dir() else device_dir
+    loaded = load_and_stage_device(
+        device_dir,
+        energies,
+        profiler_prefix="two_level_benchmark",
+        keep_h_eff_s=True,
     )
-    if not config_path.exists():
-        print(f"Skipping missing device config: {config_path}", flush=True)
+    if loaded is None:
         return
+    staged, profiler = loaded
 
-    plot_path = (
-        Path("/ritom/scratch/cscs/amaeder/tests_with_jiang/iterative_quatrex/dev/plots")
-        / device_dir.name
+    wf_solver_factory = (
+        default_solver_factory() if solver_factory is None else solver_factory
     )
-    plot_path.mkdir(parents=True, exist_ok=True)
-
-    config = parse_config(config_path)
-    setup_context(config)
-    transport_direction = "abc".index(config.device.transport_direction)
-
-    profiler = Profiler()
-    profiler.set_parameters(
-        print_path=plot_path / f"two_level_benchmark_{device_dir.name}.out",
+    min_e, max_e = min(staged.energies), max(staged.energies)
+    mid_energy = 0.5 * (min_e + max_e)
+    n_coarse_keep = (
+        max(max(n_modes_list, default=0) * 4, 200)
+        if coarse_n_modes is None
+        else coarse_n_modes
     )
-
-    with profiler.profile_range("generate_inputs", level="default"):
-        # h, s, _, _, full_systems, all_rhs, device = generate.generate_inputs(
-        #     config_path, energies=energies
-        # )
-        h, s, device = generate.generate_device(config_path)
-
-    # assert len(full_systems) == len(all_rhs) == len(energies)
-
-    # Match generate.py: bare_system = E * S - H_eff with H_eff = H + (V S + S V) / 2.
-    h_eff = h + 0.5 * (
-        s.multiply(device.potential[:, xp.newaxis])
-        + s.multiply(device.potential[xp.newaxis, :])
-    )
-
-    orbital_coordinates = device.orbital_coordinates
-    lattice_vectors = _expand_lattice(device, config)
-    periodic = _read_periodicity(config)
-    # ref_matrix = next((a for a in full_systems if a is not None), None)
-    ref_matrix = h_eff
 
     for overlap in overlap_distances:
         for domain_size in domain_sizes:
-            partitions = _infer_partitions(
-                lattice_vectors, domain_size, transport_direction=transport_direction
+            partitions, overlapping = build_verified_partition(
+                staged, domain_size, overlap
             )
-            partition = partition_orbitals(
-                orbital_coordinates,
-                lattice_vectors,
-                partitions,
-                periodic=periodic,
-            )
-            overlapping = add_overlap(
-                partition,
-                orbital_coordinates,
-                lattice_vectors,
-                overlap_distance=overlap,
-            )
-
-            report = verify_partition(
-                overlapping,
-                orbital_coordinates,
-                lattice_vectors,
-                graph=ref_matrix,
-                emit_warnings=True,
-            )
-            if not report.ok:
-                raise RuntimeError(
-                    f"Partition verification failed for {device_dir.name}: {report.errors}"
-                )
-
-            fig_part = plot_overlapping_partition(
-                orbital_coordinates,
-                lattice_vectors,
-                overlapping,
-                path=str(
-                    plot_path
-                    / f"overlapping_partition_dom{domain_size}_ov{overlap}.png"
-                ),
-            )
-            plt.close(fig_part)
 
             # Solve the local (H_eff, S) generalized eigenproblems once per partition,
             # keeping a coarse-grained subset of modes around the energy sweep midpoint
             # so the cached LocalSpectrum stays bounded in memory while supporting reuse.
-            mid_energy = 0.5 * (min(energies) + max(energies))
-            n_coarse_keep = (
-                max(max(n_modes_list, default=0) * 4, 200)
-                if coarse_n_modes is None
-                else coarse_n_modes
-            )
+            h_eff_dev = to_device_sparse(staged.h_eff_host)
+            s_dev = to_device_sparse(staged.s_host)
 
             t_spec0 = time.perf_counter()
             builder = BasisBuilder(
                 overlapping,
-                HamiltonianOverlapProblem(h_eff, s),
+                HamiltonianOverlapProblem(h_eff_dev, s_dev),
                 ShiftInvertEigenSolver(
-                    _DenseLUSolver,
+                    wf_solver_factory,
                     shift=mid_energy,
                     n_modes=n_coarse_keep,
                 ),
             )
             builder.compute_spectrum()
             t_spec = time.perf_counter() - t_spec0
+
+            del h_eff_dev, s_dev
+            free_mempool()
+
             print(
-                f"[{device_dir.name}] Computed local spectrum on {overlapping.n_domains} "
+                f"[{staged.name}] Computed local spectrum on {overlapping.n_domains} "
                 f"domains (splits={partitions}, ov={overlap} Å, "
                 f"coarse_n_modes={n_coarse_keep}) in {t_spec:.2f}s",
                 flush=True,
             )
 
-            # Print the coarse eigenvalue range for debugging
-            min_coarse_eigenvalue = xp.real(
-                xp.min(xp.asarray(builder._spectrum.eigenvalues))
-            )
-            max_coarse_eigenvalue = xp.real(
-                xp.max(xp.asarray(builder._spectrum.eigenvalues))
-            )
+            all_eigs = xp.concatenate(builder._spectrum.eigenvalues)
+            min_coarse_eig = float(xp.real(xp.min(all_eigs)))
+            max_coarse_eig = float(xp.real(xp.max(all_eigs)))
             print(
-                f"[{device_dir.name}] Coarse eigenvalue range: [{min_coarse_eigenvalue:.3e}, {max_coarse_eigenvalue:.3e}]",
+                f"[{staged.name}] Coarse eigenvalue range: "
+                f"[{min_coarse_eig:.3e}, {max_coarse_eig:.3e}]",
                 flush=True,
             )
-
-            # Assert that the min/max is outside the energy sweep range
-            if min_coarse_eigenvalue > max(energies) or max_coarse_eigenvalue < min(
-                energies
-            ):
+            if min_coarse_eig > max_e or max_coarse_eig < min_e:
                 raise RuntimeError(
-                    f"Coarse eigenvalue range [{min_coarse_eigenvalue:.3e}, {max_coarse_eigenvalue:.3e}] "
-                    f"does not cover energy sweep range [{min(energies):.3e}, {max(energies):.3e}]"
+                    f"Coarse eigenvalue range [{min_coarse_eig:.3e}, {max_coarse_eig:.3e}] "
+                    f"does not cover energy sweep range [{min_e:.3e}, {max_e:.3e}]"
                 )
 
-            for cap_strength in cap_strengths:
-                schwarz = SchwarzPreconditioner(
-                    overlapping,
-                    _DenseLUSolver,
-                    cap_strength=cap_strength,
-                    mode="ras",
-                )
+            for chunk_size in chunk_sizes:
+                for cap_strength in cap_strengths:
+                    with SchwarzPreconditioner(
+                        overlapping,
+                        wf_solver_factory,
+                        cap_strength=cap_strength,
+                        mode="ras",
+                    ) as schwarz:
+                        for n_modes in n_modes_list:
+                            for restriction in restrictions:
+                                for two_level_mode in two_level_modes:
+                                    results = []
 
-                for n_modes in n_modes_list:
-                    for restriction in restrictions:
-                        for two_level_mode in two_level_modes:
-                            valid_energies = []
-                            iters = []
-                            residuals = []
+                                    for energy, a_host, rhs_host in zip(
+                                        staged.energies,
+                                        staged.host_systems,
+                                        staged.host_rhs,
+                                    ):
+                                        if a_host is None or rhs_host is None:
+                                            continue
 
-                            # for energy, a_mat, rhs in zip(
-                            #     energies, full_systems, all_rhs
-                            # ):
-                            for energy in energies:
-                                _, _, full_systems, all_rhs = generate.generate_system(
-                                    device, h, s, energies=[energy]
-                                )
+                                        t_b0 = time.perf_counter()
+                                        basis = builder.build(
+                                            selector=NearestModesSelector(
+                                                target_energy=energy,
+                                                n_modes=n_modes,
+                                            )
+                                        )
+                                        t_basis = time.perf_counter() - t_b0
 
-                                a_mat, rhs = full_systems[0], all_rhs[0]
+                                        coarse = CoarsePreconditioner(
+                                            basis,
+                                            wf_solver_factory,
+                                            restriction=restriction,
+                                        )
+                                        precond = two_level_preconditioner(
+                                            schwarz,
+                                            coarse,
+                                            mode=two_level_mode,
+                                        )
 
-                                if a_mat is None or rhs is None:
-                                    continue
+                                        res = solve_energy_point(
+                                            a_host,
+                                            rhs_host,
+                                            precond,
+                                            energy=energy,
+                                            rtol=rtol,
+                                            restart=restart,
+                                            maxiter=maxiter,
+                                            chunk_size=chunk_size,
+                                            profiler=profiler,
+                                            pre_label="two_level preprocess",
+                                            log_memory=log_memory,
+                                        )
 
-                                t_b0 = time.perf_counter()
-                                basis = builder.build(
-                                    selector=NearestModesSelector(
-                                        target_energy=energy,
-                                        n_modes=n_modes,
+                                        print(
+                                            f"[{staged.name}] E={res.energy:.3f} eV | "
+                                            f"splits={partitions} ov={overlap} "
+                                            f"cap={cap_strength} chunk={chunk_size} "
+                                            f"n_modes={n_modes} n_coarse={basis.n_coarse} "
+                                            f"restr={restriction} 2lvl={two_level_mode} | "
+                                            f"rhs_cols={res.rhs_cols} "
+                                            f"converged={res.converged} "
+                                            f"chunk_iters={res.chunk_iters} "
+                                            f"max_iters={res.max_iters} "
+                                            f"matvecs={res.total_matvecs} "
+                                            f"max_rel_res={res.max_rel_res:.3e} "
+                                            f"(basis={t_basis:.2f}s, pre={res.t_pre:.2f}s, "
+                                            f"solve={res.t_solve:.2f}s)",
+                                            flush=True,
+                                        )
+                                        results.append(res)
+
+                                        del precond, coarse, basis
+                                        free_mempool()
+
+                                    plot_sweep_results(
+                                        results,
+                                        title=(
+                                            f"{staged.name}: splits={partitions}, "
+                                            f"overlap={overlap} Å, cap={cap_strength} eV, "
+                                            f"chunk={chunk_size}, n_modes={n_modes}, "
+                                            f"{restriction}/{two_level_mode}"
+                                        ),
+                                        output_path=(
+                                            staged.plot_path
+                                            / (
+                                                f"two_level_iterations_dom{domain_size}"
+                                                f"_ov{overlap}_cap{cap_strength}"
+                                                f"_m{n_modes}_{restriction}"
+                                                f"_{two_level_mode}_{chunk_size}.png"
+                                            )
+                                        ),
                                     )
-                                )
-                                t_basis = time.perf_counter() - t_b0
 
-                                # Print the min and max selected eigenvalues for debugging
-                                min_eigenvalue = xp.min(xp.asarray(basis.eigenvalues))
-                                max_eigenvalue = xp.max(xp.asarray(basis.eigenvalues))
-                                print(
-                                    f"[{device_dir.name}] Energy={energy:.3f} eV | "
-                                    f"Selected {basis.n_coarse} coarse modes "
-                                    f"with eigenvalues in [{min_eigenvalue:.3e}, {max_eigenvalue:.3e}]",
-                                    flush=True,
-                                )
-
-                                coarse = CoarsePreconditioner(
-                                    basis,
-                                    _DenseLUSolver,
-                                    restriction=restriction,
-                                )
-                                precond = two_level_preconditioner(
-                                    schwarz,
-                                    coarse,
-                                    mode=two_level_mode,
-                                )
-
-                                t_p0 = time.perf_counter()
-                                precond.preprocess(a_mat)
-                                t_pre = time.perf_counter() - t_p0
-
-                                t_s0 = time.perf_counter()
-                                _, info, history, col_residuals = gmres(
-                                    a_mat,
-                                    rhs,
-                                    rtol=rtol,
-                                    restart=restart,
-                                    maxiter=maxiter,
-                                    M=precond,
-                                    precond_side="right",
-                                    debug=True,
-                                )
-                                t_solve = time.perf_counter() - t_s0
-
-                                rhs_norms = xp.linalg.norm(rhs, axis=0)
-                                max_rel_res = float(
-                                    get_host(xp.max(col_residuals / rhs_norms))
-                                )
-                                n_iter = max(
-                                    (len(h_col) for h_col in history), default=0
-                                )
-
-                                print(
-                                    f"[{device_dir.name}] E={energy:.3f} eV | "
-                                    f"splits={partitions} ov={overlap} cap={cap_strength} "
-                                    f"n_modes={n_modes} n_coarse={basis.n_coarse} "
-                                    f"restr={restriction} 2lvl={two_level_mode} | "
-                                    f"rhs_cols={rhs.shape[1]} converged={info == 0} "
-                                    f"iters={n_iter} max_rel_res={max_rel_res:.3e} "
-                                    f"(basis={t_basis:.2f}s, pre={t_pre:.2f}s, "
-                                    f"solve={t_solve:.2f}s)",
-                                    flush=True,
-                                )
-
-                                valid_energies.append(energy)
-                                iters.append(n_iter)
-                                residuals.append(max_rel_res)
-
-                            if not valid_energies:
-                                continue
-
-                            fig, axes = plt.subplots(2, 1, sharex=True)
-                            axes[0].plot(valid_energies, iters, marker="o")
-                            axes[0].set_ylabel("GMRES iterations")
-                            axes[0].set_ylim(bottom=0)
-                            axes[0].grid()
-
-                            axes[1].plot(valid_energies, residuals, marker="o")
-                            axes[1].set_xlabel("Energy (eV)")
-                            axes[1].set_ylabel("Max relative residual")
-                            axes[1].set_yscale("log")
-                            axes[1].grid()
-
-                            fig.suptitle(
-                                f"{device_dir.name}: splits={partitions}, "
-                                f"overlap={overlap} Å, cap={cap_strength} eV, "
-                                f"n_modes={n_modes}, {restriction}/{two_level_mode}"
-                            )
-                            fig.tight_layout()
-                            fig.savefig(
-                                plot_path
-                                / (
-                                    f"two_level_iterations_dom{domain_size}_ov{overlap}"
-                                    f"_cap{cap_strength}_m{n_modes}"
-                                    f"_{restriction}_{two_level_mode}.png"
-                                ),
-                                dpi=300,
-                            )
-                            plt.close(fig)
+                    free_mempool()
 
 
 if __name__ == "__main__":
@@ -414,6 +248,7 @@ if __name__ == "__main__":
             domain_sizes=[20.0],
             cap_strengths=[0.5],
             n_modes_list=[50],
+            chunk_sizes=[None],
             restrictions=["galerkin"],
             two_level_modes=["vcycle"],
         )
