@@ -16,6 +16,23 @@ else:
 profiler = Profiler()
 
 
+def _balanced_chunk_bounds(m: int, max_chunk_size: int) -> list[tuple[int, int]]:
+    """Splits ``m`` columns into balanced contiguous ``(start, end)`` slices.
+
+    Each chunk has size at most ``max_chunk_size``, differing by at most 1
+    between chunks.
+    """
+    n_chunks = (m + max_chunk_size - 1) // max_chunk_size
+    base, rem = divmod(m, n_chunks)
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    for chunk_idx in range(n_chunks):
+        end = start + base + (1 if chunk_idx < rem else 0)
+        bounds.append((start, end))
+        start = end
+    return bounds
+
+
 def _apply_op(
     op: sparse.spmatrix | LinearOperator | NDArray | Callable | None,
     x: NDArray,
@@ -108,9 +125,11 @@ class BlockGMRES:
         ``"left"`` (:math:`M^{-1} A X = M^{-1} B`, minimizing the
         preconditioned residual). Default is ``"right"``.
     chunk_size : int, optional
-        Number of right-hand side columns to solve simultaneously in a
-        single Krylov block. If ``None``, all columns are solved
-        together (capped at ``n``). Default is ``None``.
+        Maximum number of right-hand side columns to solve
+        simultaneously in a single Krylov block. Columns are split into
+        balanced contiguous chunks of size at most ``chunk_size``. If
+        ``None``, all columns are solved together (capped at ``n``).
+        Default is ``None``.
     debug : bool, optional
         If ``True``, :meth:`solve` also returns per-column residual
         histories and final per-column residual norms. Default is
@@ -250,6 +269,12 @@ class BlockGMRES:
                             for col in range(p):
                                 col_histories[col].append(float(est_r_norms[col]))
 
+                        max_est_r_norm = float(xp.max(est_r_norms))
+                        print(
+                            f"Cycle {cycle}, Iteration {j}: Maximum estimated residual norm: {max_est_r_norm:.3e}",
+                            flush=True,
+                        )
+
                         if callback is not None:
                             if callback_type == "pr_norm":
                                 callback(float(xp.linalg.norm(est_r_norms)))
@@ -387,8 +412,7 @@ class BlockGMRES:
         overall_info = 0
         residual_history: list[NDArray] = []
 
-        for start in range(0, m, step):
-            end = min(start + step, m)
+        for start, end in _balanced_chunk_bounds(m, step):
             x_sol, chunk_info, chunk_hist = self._solve_chunk(
                 a=A,
                 b_chunk=b_2d[:, start:end],
