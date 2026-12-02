@@ -5,7 +5,7 @@
 import numpy as np
 import pytest
 
-from qtmg.gmres.gmres import BlockGMRES, gmres
+from qtmg.gmres.gmres import BlockGMRES, _balanced_chunk_bounds, gmres
 from qtmg.partitioning.core_partitioner import partition_orbitals
 from qtmg.partitioning.overlap_addition import add_overlap
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
@@ -130,6 +130,59 @@ def test_rhs_chunking(chunk_size: int | None):
     assert col_res.shape == (5,)
     xp.testing.assert_allclose(a @ x, b, atol=1e-9)
     assert bool(xp.all(col_res <= 1e-8))
+
+
+@pytest.mark.parametrize(
+    ("m", "max_chunk", "expected_sizes"),
+    [
+        (42, 20, [14, 14, 14]),
+        (41, 20, [14, 14, 13]),
+        (21, 20, [11, 10]),
+        (20, 20, [20]),
+        (5, 3, [3, 2]),
+        (7, 3, [3, 2, 2]),
+        (4, 1, [1, 1, 1, 1]),
+    ],
+)
+def test_balanced_chunk_bounds(m: int, max_chunk: int, expected_sizes: list[int]):
+    """Chunk bounds cover all columns contiguously with balanced sizes <= max_chunk."""
+    bounds = _balanced_chunk_bounds(m, max_chunk)
+    sizes = [end - start for start, end in bounds]
+    assert sizes == expected_sizes
+    assert bounds[0][0] == 0
+    assert bounds[-1][1] == m
+    for (_, end_prev), (start_next, _) in zip(bounds, bounds[1:]):
+        assert end_prev == start_next
+
+
+def test_balanced_chunking_in_solve():
+    """BlockGMRES.solve dispatches balanced chunks instead of a tiny tail chunk."""
+    a, _ = _chain_system(n=20, partitions=(2, 1, 1), overlap_hops=1)
+    rng = np.random.default_rng(99)
+    b = xp.asarray(
+        rng.standard_normal((20, 7)) + 1j * rng.standard_normal((20, 7)),
+        dtype=xp.complex128,
+    )
+
+    seen_widths: list[int] = []
+
+    def identity_precond(x):
+        seen_widths.append(x.shape[1])
+        return x
+
+    x, info = gmres(
+        a,
+        b,
+        M=identity_precond,
+        rtol=1e-10,
+        restart=10,
+        chunk_size=3,
+    )
+
+    assert info == 0
+    xp.testing.assert_allclose(a @ x, b, atol=1e-9)
+    # 7 columns with chunk_size=3 must split as [3, 2, 2], never [3, 3, 1].
+    assert set(seen_widths) == {2, 3}
 
 
 def test_rank_deficient_rhs_and_zero_rhs():
