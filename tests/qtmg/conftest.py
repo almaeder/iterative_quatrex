@@ -197,7 +197,7 @@ def hops_graph(device_setup: DeviceSetup):
     if formalism != "wf":
         raise ValueError(f"Unknown formalism: {formalism}")
 
-    tmp = device_setup.device.hamiltonians[(0, 0, 0)]
+    tmp = device_setup.device.hamiltonians[(0, 0, 0)].tocsr()
     tmp = (tmp.conj().T + tmp).tocsr()
     tmp.eliminate_zeros()
 

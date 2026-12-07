@@ -36,4 +36,4 @@ energy_window_min = -5
 energy_window_max = -4
 energy_window_num = 10
 
-solver.direct_solver = "mock"
+solver.direct_solver = "auto"
