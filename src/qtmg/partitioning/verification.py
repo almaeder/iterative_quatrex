@@ -23,8 +23,14 @@ import numpy as np
 
 from qtmg.partitioning.contact import ContactOrbitals
 from qtmg.partitioning.core_partitioner import Partition, fractional_coordinates
-from qtmg.partitioning.overlap_addition import OverlappingPartition, _distance_to_core
-from qttools import NDArray, xp
+from qtmg.partitioning.overlap_addition import (
+    OverlappingPartition,
+    _distance_to_core,
+    _gather_row_counts,
+)
+from qttools import NDArray, sparse, xp
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import get_host
 
@@ -266,12 +272,39 @@ def _check_overlap(
     report.stats["overlap_reach"] = reach
 
 
+def _to_unit_csr(graph) -> sparse.csr_matrix:
+    """Converts a sparse matrix or full DCSX into a unit-entry float64 CSR pattern."""
+    if isinstance(graph, DCSX):
+        if graph.symmetry is not None:
+            raise ValueError(
+                "Graph must be a full matrix (symmetry=None) for verification."
+            )
+        if graph._csx._data is not None:
+            pattern = abs(graph.tocsr()).astype(xp.float64)
+            pattern.eliminate_zeros()
+            pattern.data[:] = 1.0
+            return pattern
+        row_ptr = xp.searchsorted(graph.row_ind, xp.arange(graph.num_rows + 1)).astype(
+            graph.index_type
+        )
+        return sparse.csr_matrix(
+            (xp.ones(graph.nnz, dtype=xp.float64), graph.col_ind, row_ptr),
+            shape=(graph.num_rows, graph.num_cols),
+        )
+    pattern = abs(graph).tocsr().astype(xp.float64)
+    pattern.eliminate_zeros()
+    pattern.data[:] = 1.0
+    return pattern
+
+
 def _check_graph(
     report: VerificationReport,
     overlapping: OverlappingPartition,
     graph,
     fractional: NDArray,
     lattice_vectors: np.ndarray,
+    comm: _SubCommunicator | None = None,
+    row_offsets: np.ndarray | None = None,
 ) -> None:
     """Checks the partitioning against the sparsity pattern of the matrix.
 
@@ -281,39 +314,95 @@ def _check_graph(
         The report to add the findings to.
     overlapping : OverlappingPartition
         The partition with overlap.
-    graph : sparse matrix
-        Matrix of shape (n_orbitals, n_orbitals) whose sparsity pattern
-        is the graph.
+    graph : sparse matrix or DCSX
+        Matrix of shape ``(n_orbitals, n_orbitals)`` in serial mode, or
+        row-distributed ``(n_local, n_orbitals)`` when ``comm`` is
+        provided with ``comm.size > 1``.
     fractional : NDArray
         Fractional orbital coordinates (wrapped along periodic axes)
         with shape: (n_orbitals, 3)
     lattice_vectors : np.ndarray
         Lattice vectors (shape: (3, 3)) of the device cell, one per row.
+    comm : _SubCommunicator, optional
+        Subcommunicator when ``graph`` is row-distributed.
+    row_offsets : np.ndarray, optional
+        Cumulative row offsets across ``comm`` when distributed.
 
     """
     partition = overlapping.core
     owner = partition.owner
     n = int(owner.size)
     n_domains = partition.n_domains
+    is_distributed = comm is not None and comm.size > 1
+
+    if is_distributed:
+        assert comm is not None and row_offsets is not None
+        row_start = int(row_offsets[comm.rank])
+        row_end = int(row_offsets[comm.rank + 1])
+    else:
+        row_start = 0
+        row_end = n
 
     # Pattern with unit entries; explicit zeros are not edges.
-    pattern = abs(graph).tocsr()
-    pattern.eliminate_zeros()
-    pattern.data[:] = 1.0
+    pattern = _to_unit_csr(graph)
 
-    asymmetric = pattern - pattern.T
-    asymmetric.eliminate_zeros()
-    if asymmetric.nnz:
-        report.warn(
-            "graph-asymmetric",
-            f"the graph is not structurally symmetric ({asymmetric.nnz} unmatched "
-            "entries); hop overlaps and neighbors assume that it is.",
+    if not is_distributed:
+        asymmetric = pattern - pattern.T
+        asymmetric.eliminate_zeros()
+        if asymmetric.nnz:
+            report.warn(
+                "graph-asymmetric",
+                f"the graph is not structurally symmetric ({asymmetric.nnz} unmatched "
+                "entries); hop overlaps and neighbors assume that it is.",
+            )
+    else:
+        assert comm is not None
+        # O(N) randomized probe: P == P^T iff P v == P^T v for random v.
+        probe = xp.asarray(
+            np.random.default_rng(0).standard_normal(n), dtype=xp.float64
         )
+        if row_end > row_start:
+            u_local = pattern @ probe
+            w_local = pattern.T @ probe[row_start:row_end]
+        else:
+            u_local = xp.empty(0, dtype=xp.float64)
+            w_local = xp.zeros(n, dtype=xp.float64)
+        w_global = xp.empty_like(w_local)
+        comm.all_reduce(xp.ascontiguousarray(w_local), w_global, op="sum")
+        local_asym = xp.array(
+            [
+                (
+                    0
+                    if (
+                        row_end == row_start
+                        or bool(
+                            xp.allclose(
+                                u_local,
+                                w_global[row_start:row_end],
+                                atol=1e-10,
+                                rtol=1e-10,
+                            )
+                        )
+                    )
+                    else 1
+                )
+            ],
+            dtype=xp.int32,
+        )
+        global_asym = xp.empty_like(local_asym)
+        comm.all_reduce(local_asym, global_asym, op="max")
+        if int(global_asym[0]) > 0:
+            report.warn(
+                "graph-asymmetric",
+                "the graph is not structurally symmetric; "
+                "hop overlaps and neighbors assume that it is.",
+            )
 
     # One pass: coupled domains, and edges that jump by more than half a cell.
     pairs = set()
     jumps = [False] * 3
-    for rows, columns in _iter_edges(pattern):
+    for local_rows, columns in _iter_edges(pattern):
+        rows = local_rows + row_start if row_start else local_rows
         row_owner, column_owner = owner[rows], owner[columns]
         different = row_owner != column_owner
         if bool(different.any()):
@@ -326,6 +415,23 @@ def _check_graph(
             if not jumps[axis]:
                 jump = abs(fractional[rows, axis] - fractional[columns, axis])
                 jumps[axis] = bool((jump > 0.5).any())
+
+    if is_distributed:
+        assert comm is not None
+        local_jumps = xp.asarray([int(j) for j in jumps], dtype=xp.int32)
+        global_jumps = xp.empty_like(local_jumps)
+        comm.all_reduce(local_jumps, global_jumps, op="max")
+        jumps = [bool(int(v)) for v in get_host(global_jumps)]
+
+        local_keys = xp.asarray(sorted(pairs), dtype=xp.int64)
+        local_len = xp.array([local_keys.size], dtype=xp.int64)
+        max_len = xp.empty_like(local_len)
+        comm.all_reduce(local_len, max_len, op="max")
+        if int(max_len[0]) > 0:
+            all_keys = comm.all_gather_v(local_keys, axis=0)
+            pairs = set(int(key) for key in get_host(xp.unique(all_keys)))
+        else:
+            pairs = set()
 
     for axis in range(3):
         if partition.partitions[axis] == 1:
@@ -368,12 +474,16 @@ def _check_graph(
     dropped, needed = [], 0.0
     for k, ext in enumerate(overlapping.indices):
         core = partition.core_indices[k]
-        if core.size == 0:
+        if is_distributed:
+            local_core = core[(core >= row_start) & (core < row_end)] - row_start
+        else:
+            local_core = core
+        if local_core.size == 0:
             dropped.append(0)
             continue
         in_ext = xp.zeros(n, dtype=bool)
         in_ext[ext] = True
-        columns = pattern[core].indices
+        columns = pattern[local_core].indices
         outside = columns[~in_ext[columns]]
         dropped.append(int(outside.size))
         if outside.size:
@@ -385,6 +495,19 @@ def _check_graph(
                 heights,
             )
             needed = max(needed, float(distance[outside].max()))
+
+    if is_distributed:
+        assert comm is not None
+        local_dropped = xp.asarray(dropped, dtype=xp.int64)
+        global_dropped = xp.empty_like(local_dropped)
+        comm.all_reduce(local_dropped, global_dropped, op="sum")
+        dropped = [int(v) for v in get_host(global_dropped)]
+
+        local_needed = xp.array([needed], dtype=xp.float64)
+        global_needed = xp.empty_like(local_needed)
+        comm.all_reduce(local_needed, global_needed, op="max")
+        needed = float(global_needed[0])
+
     report.stats["dropped_couplings"] = dropped
     report.stats["dropped_reach"] = needed
 
@@ -516,6 +639,7 @@ def verify_partition(
     atol: float = 1e-10,
     emit_warnings: bool = True,
     raise_on_error: bool = True,
+    comm: _SubCommunicator | None = None,
 ) -> VerificationReport:
     """Verifies a partitioning at runtime.
 
@@ -531,9 +655,11 @@ def verify_partition(
         Cartesian orbital positions with shape: (n_orbitals, 3)
     lattice_vectors : NDArray
         Lattice vectors (shape: (3, 3)) of the device cell, one per row.
-    graph : sparse matrix, optional
-        Matrix of shape (n_orbitals, n_orbitals) whose sparsity pattern
-        is the graph.
+    graph : sparse matrix or DCSX, optional
+        Matrix of shape ``(n_orbitals, n_orbitals)`` in serial mode, or
+        row-distributed ``(n_local, n_orbitals)`` when ``comm`` is
+        provided with ``comm.size > 1``. Must be a full matrix
+        (``symmetry=None`` for ``DCSX``).
     contacts : ContactOrbitals, optional
         The orbitals of the contacts.
     max_imbalance : float, optional
@@ -541,9 +667,13 @@ def verify_partition(
     atol : float, optional
         Absolute tolerance for the partition of unity and distances.
     emit_warnings : bool, optional
-        Whether to emit every warning with `warnings.warn`.
+        Whether to emit every warning with `warnings.warn` (rank 0 only
+        in distributed mode).
     raise_on_error : bool, optional
         Whether to raise a `PartitionError` if an error was found.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed ``graph``. Default is
+        ``None`` (serial).
 
     Returns
     -------
@@ -552,12 +682,27 @@ def verify_partition(
     """
     partition = overlapping.core
     n = int(partition.owner.size)
+    is_distributed = comm is not None and comm.size > 1
 
     coords = xp.asarray(orbital_coordinates)
     if coords.shape != (n, 3):
         raise ValueError("orbital_coordinates must have shape (n_orbitals, 3).")
-    if graph is not None and graph.shape != (n, n):
-        raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
+
+    row_offsets = None
+    if graph is not None:
+        if is_distributed:
+            assert comm is not None
+            row_counts = _gather_row_counts(graph.shape[0], comm)
+            n_global = int(np.sum(row_counts))
+            if n_global != n or graph.shape[1] != n:
+                raise ValueError(
+                    f"Distributed graph must have global shape {(n, n)}, "
+                    f"got local shape {graph.shape} with total rows {n_global}."
+                )
+            row_offsets = np.cumsum(np.concatenate(([0], row_counts)))
+        else:
+            if graph.shape != (n, n):
+                raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
     lattice = np.asarray(lattice_vectors)
 
     report = VerificationReport()
@@ -570,11 +715,19 @@ def verify_partition(
             coords, lattice, partition.origin, partition.periodic
         )
         if graph is not None:
-            _check_graph(report, overlapping, graph, fractional, lattice)
+            _check_graph(
+                report,
+                overlapping,
+                graph,
+                fractional,
+                lattice,
+                comm=comm if is_distributed else None,
+                row_offsets=row_offsets,
+            )
         if contacts is not None:
             _check_contacts(report, overlapping, contacts, fractional, lattice)
 
-    if emit_warnings:
+    if emit_warnings and (not is_distributed or comm.rank == 0):
         for issue in report.warnings:
             warnings.warn(f"[{issue.code}] {issue.message}", stacklevel=2)
     if raise_on_error and report.errors:

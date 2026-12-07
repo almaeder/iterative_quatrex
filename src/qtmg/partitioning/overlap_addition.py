@@ -19,7 +19,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from qtmg.partitioning.core_partitioner import Partition, fractional_coordinates
-from qttools import NDArray, xp
+from qttools import NDArray, sparse, xp
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 
 profiler = Profiler()
@@ -136,18 +138,75 @@ def _distance_to_core(
     return xp.sqrt(squared)
 
 
-def _grow_by_hops(pattern, core_mask: NDArray, hops: int) -> NDArray:
+def _gather_row_counts(n_local: int, comm: _SubCommunicator) -> np.ndarray:
+    """Gathers local row counts from all ranks in ``comm`` as a host int64 array."""
+    local_count = np.array([n_local], dtype=np.int64)
+    counts = np.empty(comm.size, dtype=np.int64)
+    comm.all_gather(local_count, counts, backend="device_mpi")
+    return counts
+
+
+def _all_gather_mask(
+    local_mask: NDArray,
+    comm: _SubCommunicator,
+    uniform_rows: bool,
+    gather_mask: NDArray | None,
+) -> NDArray:
+    """All-gathers a 1D row-distributed boolean mask across ``comm``."""
+    send = local_mask.astype(xp.int32)
+    if uniform_rows:
+        recv = xp.empty(comm.size * send.size, dtype=xp.int32)
+        comm.all_gather(xp.ascontiguousarray(send), recv)
+        return recv.astype(bool)
+    return comm.all_gather_v(send, axis=0, mask=gather_mask).astype(bool)
+
+
+def _to_pattern_csr(graph) -> sparse.csr_matrix:
+    """Converts a sparse matrix or full DCSX into a positive float32 CSR pattern."""
+    if isinstance(graph, DCSX):
+        if graph.symmetry is not None:
+            raise ValueError(
+                "Graph must be a full matrix (symmetry=None) for hop-based overlap."
+            )
+        if graph._csx._data is not None:
+            return abs(graph.tocsr()).astype(xp.float32)
+        row_ptr = xp.searchsorted(graph.row_ind, xp.arange(graph.num_rows + 1)).astype(
+            graph.index_type
+        )
+        return sparse.csr_matrix(
+            (xp.ones(graph.nnz, dtype=xp.float32), graph.col_ind, row_ptr),
+            shape=(graph.num_rows, graph.num_cols),
+        )
+    return abs(graph).astype(xp.float32)
+
+
+def _grow_by_hops(
+    pattern,
+    core_mask: NDArray,
+    hops: int,
+    comm: _SubCommunicator | None = None,
+    uniform_rows: bool = True,
+    gather_mask: NDArray | None = None,
+) -> NDArray:
     """Finds the orbitals within a number of hops of the core.
 
     Parameters
     ----------
     pattern : sparse matrix
-        Matrix of shape (n_orbitals, n_orbitals) whose nonzero entries
-        are the edges of the graph.
+        Matrix of shape ``(n_orbitals, n_orbitals)`` in serial mode, or
+        ``(n_local, n_orbitals)`` in distributed mode, whose nonzero
+        entries are the edges of the graph.
     core_mask : NDArray
         Boolean mask of the core orbitals, shape: (n_orbitals,)
     hops : int
         Maximum number of hops away from the core.
+    comm : _SubCommunicator, optional
+        Subcommunicator when ``pattern`` is row-distributed.
+    uniform_rows : bool, optional
+        Whether all ranks own the same number of rows.
+    gather_mask : NDArray, optional
+        Precomputed boolean mask for ``comm.all_gather_v`` when
+        ``uniform_rows`` is ``False``.
 
     Returns
     -------
@@ -156,10 +215,20 @@ def _grow_by_hops(pattern, core_mask: NDArray, hops: int) -> NDArray:
         hops, excluding the core orbitals, shape: (n_orbitals,)
 
     """
+    is_distributed = comm is not None and comm.size > 1
     visited = core_mask.copy()
     frontier = core_mask
     for _ in range(hops):
-        new = (pattern @ frontier.astype(pattern.dtype) > 0) & ~visited
+        if pattern.shape[0] > 0:
+            local_reached = (pattern @ frontier.astype(pattern.dtype)) > 0
+        else:
+            local_reached = xp.zeros(0, dtype=bool)
+        if is_distributed:
+            assert comm is not None
+            reached = _all_gather_mask(local_reached, comm, uniform_rows, gather_mask)
+        else:
+            reached = local_reached
+        new = reached & ~visited
         if not bool(new.any()):
             break
         visited |= new
@@ -214,6 +283,7 @@ def add_overlap(
     overlap_distance: float | None = None,
     overlap_hops: int | None = None,
     graph=None,
+    comm: _SubCommunicator | None = None,
 ) -> OverlappingPartition:
     """Extend every core domain by an overlap.
 
@@ -237,10 +307,16 @@ def add_overlap(
     overlap_hops : int, optional
         Orbitals that can be reached from the core of a domain within
         this number of hops on `graph` are added to its overlap.
-    graph : sparse matrix, optional
-        Matrix of shape (n_orbitals, n_orbitals) whose sparsity pattern
-        is the graph. It is assumed to be structurally symmetric. Only
-        needed (and used) for `overlap_hops`.
+    graph : sparse matrix or DCSX, optional
+        Matrix of shape ``(n_orbitals, n_orbitals)`` in serial mode, or
+        row-distributed ``(n_local, n_orbitals)`` when ``comm`` is
+        provided with ``comm.size > 1``. Must be a full matrix
+        (``symmetry=None`` for ``DCSX``) and is assumed to be
+        structurally symmetric. Only needed (and used) for
+        `overlap_hops`.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed ``graph``. Ignored when
+        using ``overlap_distance``. Default is ``None`` (serial).
 
     Returns
     -------
@@ -252,18 +328,39 @@ def add_overlap(
 
     coords = xp.asarray(orbital_coordinates)
     n_orbitals = coords.shape[0]
+    is_distributed = comm is not None and comm.size > 1
 
     pattern = None
+    uniform_rows = True
+    gather_mask = None
     if overlap_hops is not None:
         overlap_hops = int(overlap_hops)
         if overlap_hops < 0:
             raise ValueError("overlap_hops must be non-negative.")
         if graph is None:
             raise ValueError("overlap_hops needs the graph.")
-        if graph.shape != (n_orbitals, n_orbitals):
-            raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
+        if is_distributed:
+            assert comm is not None
+            row_counts = _gather_row_counts(graph.shape[0], comm)
+            n_global = int(np.sum(row_counts))
+            if n_global != n_orbitals or graph.shape[1] != n_orbitals:
+                raise ValueError(
+                    f"Distributed graph must have global shape {(n_orbitals, n_orbitals)}, "
+                    f"got local shape {graph.shape} with total rows {n_global}."
+                )
+            uniform_rows = bool(np.all(row_counts == row_counts[0]))
+            if not uniform_rows:
+                max_count = int(np.max(row_counts))
+                gather_mask = xp.zeros(max_count * comm.size, dtype=bool)
+                for r in range(comm.size):
+                    gather_mask[max_count * r : max_count * r + int(row_counts[r])] = (
+                        True
+                    )
+        else:
+            if graph.shape != (n_orbitals, n_orbitals):
+                raise ValueError("graph must have shape (n_orbitals, n_orbitals).")
         # Only the pattern matters: abs() avoids cancellations in sums.
-        pattern = abs(graph).astype(xp.float32)
+        pattern = _to_pattern_csr(graph)
     else:
         overlap_distance = float(overlap_distance)
         if overlap_distance < 0:
@@ -292,7 +389,14 @@ def add_overlap(
         if pattern is None:
             overlap_mask = (distance <= overlap_distance) & ~core_mask
         else:
-            overlap_mask = _grow_by_hops(pattern, core_mask, overlap_hops)
+            overlap_mask = _grow_by_hops(
+                pattern,
+                core_mask,
+                overlap_hops,
+                comm=comm if is_distributed else None,
+                uniform_rows=uniform_rows,
+                gather_mask=gather_mask,
+            )
 
         extended = xp.concatenate([core_indices, xp.flatnonzero(overlap_mask)])
         indices.append(extended)
