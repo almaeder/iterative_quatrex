@@ -554,7 +554,7 @@ class CSX:
 
         out = xp.empty(
             self.local_stack_shape + (self.num_rows,) + other.shape[1:],
-            dtype=self.dtype,
+            dtype=xp.result_type(self.dtype, other.dtype),
         )
 
         for idx in np.ndindex(self.local_stack_shape):

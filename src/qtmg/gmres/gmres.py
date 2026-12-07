@@ -5,7 +5,11 @@
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+
 from qttools import NDArray, sparse, xp
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 
 if sparse.__name__ == "cupyx.scipy.sparse":
@@ -34,14 +38,14 @@ def _balanced_chunk_bounds(m: int, max_chunk_size: int) -> list[tuple[int, int]]
 
 
 def _apply_op(
-    op: sparse.spmatrix | LinearOperator | NDArray | Callable | None,
+    op: sparse.spmatrix | LinearOperator | DCSX | NDArray | Callable | None,
     x: NDArray,
 ) -> NDArray:
     """Applies a linear operator, matrix, or callable to an array.
 
     Parameters
     ----------
-    op : sparse.spmatrix, LinearOperator, NDArray, Callable, or None
+    op : sparse.spmatrix, LinearOperator, DCSX, NDArray, Callable, or None
         The operator to apply. If ``None``, returns ``x`` unchanged.
     x : NDArray
         Input vector or block of column vectors.
@@ -57,6 +61,130 @@ def _apply_op(
     if callable(op) and not hasattr(op, "matvec") and not hasattr(op, "__matmul__"):
         return op(x)
     return op @ x
+
+
+def _gather_row_counts(n_local: int, comm: _SubCommunicator) -> np.ndarray:
+    """Gathers local row counts from all ranks in ``comm`` as a host int64 array."""
+    local_count = np.array([n_local], dtype=np.int64)
+    counts = np.empty(comm.size, dtype=np.int64)
+    comm.all_gather(local_count, counts, backend="device_mpi")
+    return counts
+
+
+def _all_reduce_sum(arr: NDArray, comm: _SubCommunicator | None) -> NDArray:
+    """Sums an array across all ranks in ``comm`` (NCCL-safe for complex)."""
+    if comm is None or comm.size == 1:
+        return arr
+    send = xp.ascontiguousarray(arr)
+    if xp.iscomplexobj(send):
+        real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+        send_real = send.view(real_dtype)
+        recv_real = xp.empty_like(send_real)
+        comm.all_reduce(send_real, recv_real, op="sum")
+        return recv_real.view(send.dtype)
+    recv = xp.empty_like(send)
+    comm.all_reduce(send, recv, op="sum")
+    return recv
+
+
+def _bcast_array(arr: NDArray, comm: _SubCommunicator, root: int = 0) -> NDArray:
+    """Broadcasts an array from ``root`` across ``comm`` (NCCL-safe for complex)."""
+    buf = xp.ascontiguousarray(arr)
+    if xp.iscomplexobj(buf):
+        real_dtype = xp.real(xp.empty(0, dtype=buf.dtype)).dtype
+        comm.bcast(buf.view(real_dtype), root=root)
+        return buf
+    comm.bcast(buf, root=root)
+    return buf
+
+
+def _sync_bool(flag: bool, comm: _SubCommunicator | None) -> bool:
+    """Broadcasts rank 0's boolean decision so all ranks branch identically."""
+    if comm is None or comm.size == 1:
+        return flag
+    buf = xp.array([1 if flag else 0], dtype=xp.int32)
+    comm.bcast(buf, root=0)
+    return bool(int(buf[0]))
+
+
+def _all_gather_rows(
+    x: NDArray,
+    comm: _SubCommunicator,
+    uniform_rows: bool,
+    gather_mask: NDArray | None,
+) -> NDArray:
+    """All-gathers a row-distributed 2D array along axis 0."""
+    if uniform_rows:
+        send = xp.ascontiguousarray(x)
+        n_local, p = send.shape
+        recv = xp.empty((comm.size * n_local, p), dtype=send.dtype)
+        if xp.iscomplexobj(send):
+            real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+            comm.all_gather(send.view(real_dtype), recv.view(real_dtype))
+        else:
+            comm.all_gather(send, recv)
+        return recv
+    return comm.all_gather_v(x, axis=0, mask=gather_mask)
+
+
+def _distributed_norm(x: NDArray, comm: _SubCommunicator | None) -> NDArray:
+    """Computes column-wise Euclidean norms of a (possibly row-distributed) 2D block."""
+    if comm is None or comm.size == 1:
+        return xp.linalg.norm(x, axis=0)
+    local_sq = xp.sum(xp.abs(x) ** 2, axis=0)
+    global_sq = _all_reduce_sum(local_sq, comm)
+    return xp.sqrt(global_sq)
+
+
+def _distributed_inner(
+    a: NDArray, b: NDArray, comm: _SubCommunicator | None
+) -> NDArray:
+    """Computes ``a.conj().T @ b`` for (possibly row-distributed) 2D blocks."""
+    local = a.conj().T @ b
+    return _all_reduce_sum(local, comm)
+
+
+def _distributed_tsqr(
+    w: NDArray,
+    comm: _SubCommunicator | None,
+    row_counts: np.ndarray | None,
+) -> tuple[NDArray, NDArray]:
+    """Computes a reduced QR factorization of a row-distributed tall-skinny block."""
+    if comm is None or comm.size == 1:
+        return xp.linalg.qr(w, mode="reduced")
+
+    q_loc, r_loc = xp.linalg.qr(w, mode="reduced")
+    p = w.shape[1]
+
+    assert row_counts is not None
+    k_counts = np.minimum(row_counts, p)
+    k_offsets = np.cumsum(np.concatenate(([0], k_counts)))
+    k_total = int(k_offsets[-1])
+
+    if np.all(k_counts == p):
+        send = xp.ascontiguousarray(r_loc)
+        r_stacked = xp.empty((comm.size * p, p), dtype=send.dtype)
+        if xp.iscomplexobj(send):
+            real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+            comm.all_gather(send.view(real_dtype), r_stacked.view(real_dtype))
+        else:
+            comm.all_gather(send, r_stacked)
+    else:
+        r_stacked = comm.all_gather_v(r_loc, axis=0)
+
+    if comm.rank == 0:
+        q_global, r_global = xp.linalg.qr(r_stacked, mode="reduced")
+    else:
+        q_global = xp.empty((k_total, p), dtype=r_stacked.dtype)
+        r_global = xp.empty((p, p), dtype=r_stacked.dtype)
+
+    q_global = _bcast_array(q_global, comm, root=0)
+    r_global = _bcast_array(r_global, comm, root=0)
+
+    start = int(k_offsets[comm.rank])
+    end = int(k_offsets[comm.rank + 1])
+    q = q_loc @ q_global[start:end, :]
+    return q, r_global
 
 
 @profiler.profile(label="BlockGMRES: reconstruct", level="debug")
@@ -101,8 +229,8 @@ class BlockGMRES:
 
     Solves :math:`A X = B` for a square linear operator :math:`A` and one
     or more right-hand side vectors :math:`B` using restarted Block
-    GMRES with double Modified Gram-Schmidt orthogonalization and
-    least-squares projection.
+    GMRES with Block Classical Gram-Schmidt with reorthogonalization
+    (CGS2) and least-squares projection.
 
     Parameters
     ----------
@@ -134,6 +262,12 @@ class BlockGMRES:
         If ``True``, :meth:`solve` also returns per-column residual
         histories and final per-column residual norms. Default is
         ``False``.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed solves. When provided with
+        ``comm.size > 1``, ``A`` is expected to have local shape
+        ``(n_local, n_global)`` (full matrix, row-split across ranks)
+        and ``b`` / ``x0`` / ``X`` have local shape ``(n_local,)`` or
+        ``(n_local, m)``. Default is ``None`` (serial solve).
 
     """
 
@@ -146,6 +280,7 @@ class BlockGMRES:
         precond_side: str = "right",
         chunk_size: int | None = None,
         debug: bool = False,
+        comm: _SubCommunicator | None = None,
     ) -> None:
         if rtol < 0.0:
             raise ValueError("rtol must be non-negative.")
@@ -167,27 +302,33 @@ class BlockGMRES:
         self.precond_side = precond_side
         self.chunk_size = chunk_size
         self.debug = bool(debug)
+        self.comm = comm
 
     def _solve_chunk(
         self,
-        a: sparse.spmatrix | LinearOperator | NDArray,
+        apply_a: Callable[[NDArray], NDArray],
         b_chunk: NDArray,
         x_chunk: NDArray,
         m_op: Any,
         max_cycles: int,
         callback: Callable[[Any], None] | None,
         callback_type: str,
+        row_counts: np.ndarray | None,
     ) -> tuple[NDArray, int, list[list[float]]]:
         """Solves a single block of right-hand side columns."""
-        n, p = b_chunk.shape
+        n_local, p = b_chunk.shape
         dtype = x_chunk.dtype
         m_restart = self.restart
+        active_comm = (
+            self.comm if self.comm is not None and self.comm.size > 1 else None
+        )
+        is_root = active_comm is None or active_comm.rank == 0
 
         if self.precond_side == "left" and m_op is not None:
             ref_rhs = _apply_op(m_op, b_chunk)
         else:
             ref_rhs = b_chunk
-        ref_norms = xp.linalg.norm(ref_rhs, axis=0)
+        ref_norms = _distributed_norm(ref_rhs, active_comm)
         tol = xp.maximum(self.rtol * ref_norms, self.atol)
 
         col_histories: list[list[float]] = [[] for _ in range(p)]
@@ -195,22 +336,22 @@ class BlockGMRES:
         info = max_cycles
         for cycle in range(max_cycles):
             with profiler.profile_range(label="BlockGMRES: cycle", level="debug"):
-                r = b_chunk - _apply_op(a, x_chunk)
+                r = b_chunk - apply_a(x_chunk)
                 if self.precond_side == "left" and m_op is not None:
                     r = _apply_op(m_op, r)
 
-                r_norms = xp.linalg.norm(r, axis=0)
+                r_norms = _distributed_norm(r, active_comm)
                 if cycle == 0 and self.debug:
                     for col in range(p):
                         col_histories[col].append(float(r_norms[col]))
 
-                if bool(xp.all(r_norms <= tol)):
+                if _sync_bool(bool(xp.all(r_norms <= tol)), active_comm):
                     info = 0
                     break
 
-                q0, r_qr = xp.linalg.qr(r, mode="reduced")
+                q0, r_qr = _distributed_tsqr(r, active_comm, row_counts)
 
-                v_basis = xp.zeros((m_restart + 1, n, p), dtype=dtype)
+                v_basis = xp.zeros((m_restart + 1, n_local, p), dtype=dtype)
                 v_basis[0] = q0
 
                 h_mat = xp.zeros(((m_restart + 1) * p, m_restart * p), dtype=dtype)
@@ -232,25 +373,30 @@ class BlockGMRES:
                             label="BlockGMRES: apply_op", level="debug"
                         ):
                             if self.precond_side == "right" and m_op is not None:
-                                w = _apply_op(a, _apply_op(m_op, v_j))
+                                w = apply_a(_apply_op(m_op, v_j))
                             elif self.precond_side == "left" and m_op is not None:
-                                w = _apply_op(m_op, _apply_op(a, v_j))
+                                w = _apply_op(m_op, apply_a(v_j))
                             else:
-                                w = _apply_op(a, v_j)
+                                w = apply_a(v_j)
 
-                        # Double Modified Gram-Schmidt for orthogonality stability.
+                        # Block Classical Gram-Schmidt with reorthogonalization (CGS2):
+                        # batches all projections per pass into a single all-reduce.
                         with profiler.profile_range(
                             label="BlockGMRES: orthogonalize", level="debug"
                         ):
+                            v_prev = (
+                                v_basis[: j + 1]
+                                .transpose(1, 0, 2)
+                                .reshape(n_local, (j + 1) * p)
+                            )
                             for _ in range(2):
-                                for i in range(j + 1):
-                                    h_ij = v_basis[i].conj().T @ w
-                                    h_mat[
-                                        i * p : (i + 1) * p, j * p : (j + 1) * p
-                                    ] += h_ij
-                                    w = w - v_basis[i] @ h_ij
+                                h_col = _distributed_inner(v_prev, w, active_comm)
+                                h_mat[: (j + 1) * p, j * p : (j + 1) * p] += h_col
+                                w = w - v_prev @ h_col
 
-                            q_next, h_next = xp.linalg.qr(w, mode="reduced")
+                            q_next, h_next = _distributed_tsqr(
+                                w, active_comm, row_counts
+                            )
                             h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = (
                                 h_next
                             )
@@ -269,11 +415,12 @@ class BlockGMRES:
                             for col in range(p):
                                 col_histories[col].append(float(est_r_norms[col]))
 
-                        max_est_r_norm = float(xp.max(est_r_norms))
-                        print(
-                            f"Cycle {cycle}, Iteration {j}: Maximum estimated residual norm: {max_est_r_norm:.3e}",
-                            flush=True,
-                        )
+                        if is_root:
+                            max_est_r_norm = float(xp.max(est_r_norms))
+                            print(
+                                f"Cycle {cycle}, Iteration {j}: Maximum estimated residual norm: {max_est_r_norm:.3e}",
+                                flush=True,
+                            )
 
                         if callback is not None:
                             if callback_type == "pr_norm":
@@ -288,7 +435,7 @@ class BlockGMRES:
                                 )
                                 callback(x_tmp[:, 0] if p == 1 else x_tmp)
 
-                        if bool(xp.all(est_r_norms <= tol)):
+                        if _sync_bool(bool(xp.all(est_r_norms <= tol)), active_comm):
                             converged_inner = True
                             break
 
@@ -297,10 +444,11 @@ class BlockGMRES:
                 )
 
                 if converged_inner:
-                    r_check = b_chunk - _apply_op(a, x_chunk)
+                    r_check = b_chunk - apply_a(x_chunk)
                     if self.precond_side == "left" and m_op is not None:
                         r_check = _apply_op(m_op, r_check)
-                    if bool(xp.all(xp.linalg.norm(r_check, axis=0) <= tol)):
+                    r_check_norms = _distributed_norm(r_check, active_comm)
+                    if _sync_bool(bool(xp.all(r_check_norms <= tol)), active_comm):
                         info = 0
                         break
 
@@ -309,7 +457,7 @@ class BlockGMRES:
     @profiler.profile(label="BlockGMRES: solve", level="default")
     def solve(
         self,
-        A: sparse.spmatrix | LinearOperator | NDArray,
+        A: sparse.spmatrix | LinearOperator | DCSX | NDArray,
         b: NDArray,
         x0: NDArray | None = None,
         *,
@@ -321,11 +469,13 @@ class BlockGMRES:
 
         Parameters
         ----------
-        A : sparse.spmatrix, LinearOperator, or NDArray
-            Square linear system operator of shape ``(n, n)``.
+        A : sparse.spmatrix, LinearOperator, DCSX, or NDArray
+            Linear system operator of shape ``(n, n)`` in serial mode,
+            or ``(n_local, n_global)`` in distributed mode (full matrix,
+            row-split across ranks).
         b : NDArray
             Right-hand side vector of shape ``(n,)`` or matrix of shape
-            ``(n, m)``.
+            ``(n, m)`` (local rows ``n_local`` in distributed mode).
         x0 : NDArray, optional
             Initial guess with the same shape as ``b``. Defaults to
             zeros.
@@ -367,16 +517,63 @@ class BlockGMRES:
             raise ValueError(f"b must be 1D or 2D, got shape {b_arr.shape}.")
 
         b_2d = b_arr[:, None] if is_1d else b_arr
-        n, m = b_2d.shape
+        n_local, m = b_2d.shape
 
-        if A.shape != (n, n):
-            raise ValueError(
-                f"Incompatible shapes: A has shape {A.shape}, b has {n} rows."
-            )
-        if M is not None and hasattr(M, "shape") and M.shape != (n, n):
-            raise ValueError(
-                f"Incompatible shapes: M has shape {M.shape}, expected {(n, n)}."
-            )
+        is_distributed = self.comm is not None and self.comm.size > 1
+        if is_distributed:
+            assert self.comm is not None
+            row_counts = _gather_row_counts(n_local, self.comm)
+            n_global = int(np.sum(row_counts))
+            uniform_rows = bool(np.all(row_counts == row_counts[0]))
+            if uniform_rows:
+                gather_mask = None
+            else:
+                max_count = int(np.max(row_counts))
+                gather_mask = xp.zeros(max_count * self.comm.size, dtype=bool)
+                for r in range(self.comm.size):
+                    gather_mask[max_count * r : max_count * r + int(row_counts[r])] = (
+                        True
+                    )
+
+            if isinstance(A, DCSX) and A.symmetry is not None:
+                raise ValueError(
+                    "Distributed BlockGMRES requires a full matrix (symmetry=None)."
+                )
+            if A.shape != (n_local, n_global):
+                raise ValueError(
+                    f"Incompatible shapes: A has shape {A.shape}, expected {(n_local, n_global)}."
+                )
+            if (
+                M is not None
+                and hasattr(M, "shape")
+                and M.shape not in ((n_local, n_local), (n_local, n_global))
+            ):
+                raise ValueError(
+                    f"Incompatible shapes: M has shape {M.shape}, expected "
+                    f"{(n_local, n_local)} or {(n_local, n_global)}."
+                )
+
+            def apply_a(x: NDArray) -> NDArray:
+                assert self.comm is not None
+                x_global = _all_gather_rows(x, self.comm, uniform_rows, gather_mask)
+                return _apply_op(A, x_global)
+
+        else:
+            row_counts = None
+            n_global = n_local
+            if isinstance(A, DCSX) and A.symmetry is not None:
+                raise ValueError("BlockGMRES requires a full matrix (symmetry=None).")
+            if A.shape != (n_local, n_local):
+                raise ValueError(
+                    f"Incompatible shapes: A has shape {A.shape}, b has {n_local} rows."
+                )
+            if M is not None and hasattr(M, "shape") and M.shape != (n_local, n_local):
+                raise ValueError(
+                    f"Incompatible shapes: M has shape {M.shape}, expected {(n_local, n_local)}."
+                )
+
+            def apply_a(x: NDArray) -> NDArray:
+                return _apply_op(A, x)
 
         if x0 is None:
             dtype = (
@@ -384,7 +581,7 @@ class BlockGMRES:
                 if hasattr(A, "dtype")
                 else b_2d.dtype
             )
-            x_2d = xp.zeros((n, m), dtype=dtype)
+            x_2d = xp.zeros((n_local, m), dtype=dtype)
         else:
             x0_arr = xp.asarray(x0)
             if x0_arr.shape != b_arr.shape:
@@ -406,21 +603,26 @@ class BlockGMRES:
                 return x_out, 0, [], xp.zeros(0, dtype=xp.float64)
             return x_out, 0
 
-        max_cycles = self.maxiter if self.maxiter is not None else min(10000, n)
-        step = min(self.chunk_size, n) if self.chunk_size is not None else min(m, n)
+        max_cycles = self.maxiter if self.maxiter is not None else min(10000, n_global)
+        step = (
+            min(self.chunk_size, n_global)
+            if self.chunk_size is not None
+            else min(m, n_global)
+        )
 
         overall_info = 0
         residual_history: list[NDArray] = []
 
         for start, end in _balanced_chunk_bounds(m, step):
             x_sol, chunk_info, chunk_hist = self._solve_chunk(
-                a=A,
+                apply_a=apply_a,
                 b_chunk=b_2d[:, start:end],
                 x_chunk=x_2d[:, start:end],
                 m_op=M,
                 max_cycles=max_cycles,
                 callback=callback,
                 callback_type=callback_type,
+                row_counts=row_counts,
             )
             x_2d[:, start:end] = x_sol
             overall_info = max(overall_info, chunk_info)
@@ -431,15 +633,16 @@ class BlockGMRES:
         x_out = x_2d[:, 0] if is_1d else x_2d
 
         if self.debug:
-            true_res = b_2d - _apply_op(A, x_2d)
-            col_residuals = xp.linalg.norm(true_res, axis=0)
+            active_comm = self.comm if is_distributed else None
+            true_res = b_2d - apply_a(x_2d)
+            col_residuals = _distributed_norm(true_res, active_comm)
             return x_out, overall_info, residual_history, col_residuals
 
         return x_out, overall_info
 
 
 def gmres(
-    A: sparse.spmatrix | LinearOperator | NDArray,
+    A: sparse.spmatrix | LinearOperator | DCSX | NDArray,
     b: NDArray,
     x0: NDArray | None = None,
     *,
@@ -453,6 +656,7 @@ def gmres(
     callback: Callable[[Any], None] | None = None,
     callback_type: str | None = None,
     debug: bool = False,
+    comm: _SubCommunicator | None = None,
 ) -> tuple[NDArray, int] | tuple[NDArray, int, list[NDArray], NDArray]:
     """Solves :math:`A X = B` using restarted Block GMRES.
 
@@ -461,11 +665,13 @@ def gmres(
 
     Parameters
     ----------
-    A : sparse.spmatrix, LinearOperator, or NDArray
-        Square linear system operator of shape ``(n, n)``.
+    A : sparse.spmatrix, LinearOperator, DCSX, or NDArray
+        Linear system operator of shape ``(n, n)`` in serial mode, or
+        ``(n_local, n_global)`` in distributed mode (full matrix,
+        row-split across ranks).
     b : NDArray
         Right-hand side vector of shape ``(n,)`` or matrix of shape
-        ``(n, m)``.
+        ``(n, m)`` (local rows ``n_local`` in distributed mode).
     x0 : NDArray, optional
         Initial guess with the same shape as ``b``.
     rtol : float, optional
@@ -492,6 +698,8 @@ def gmres(
     debug : bool, optional
         If ``True``, also return per-column residual histories and final
         per-column residual norms. Default is ``False``.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed solves. Default is ``None``.
 
     Returns
     -------
@@ -514,6 +722,7 @@ def gmres(
         precond_side=precond_side,
         chunk_size=chunk_size,
         debug=debug,
+        comm=comm,
     )
     return solver.solve(
         A,
