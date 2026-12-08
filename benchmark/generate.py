@@ -173,6 +173,14 @@ class BenchmarkSystem:
         return int(self.device.num_orbitals)
 
     @property
+    def local_rows(self) -> tuple[int, int]:
+        """Exclusive ``(start_row, end_row)`` range owned by this rank."""
+        return (
+            int(self.device.row_offsets[self.comm.rank]),
+            int(self.device.row_offsets[self.comm.rank + 1]),
+        )
+
+    @property
     def orbital_coordinates(self) -> Any:
         """Global orbital coordinates of shape ``(n_orbitals, 3)``."""
         return self.device.orbital_coordinates
@@ -230,14 +238,20 @@ class BenchmarkSystem:
         self,
         energy: float,
         kpoint: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        expand_low_rank: bool = True,
     ) -> Iterator[tuple[DCSX | None, NDArray | None]]:
-        """Assembles the full row-block system matrix and local RHS on the fly.
+        """Assembles the row-block system matrix and local RHS on the fly.
 
         Uses ``QTBM`` directly to compute the bare system matrix, contact
         OBCs, RHS, and (when ``not low_rank_obc``) self-energy insertion.
-        When ``low_rank_obc=True``, yields the expanded full
-        (``symmetry=None``) bare system matrix—preserving ``float64`` storage
-        whenever real-matrix optimization is active.
+        When ``low_rank_obc=True`` and ``expand_low_rank=True`` (default),
+        yields the expanded full (``symmetry=None``) bare system matrix—
+        preserving ``float64`` storage whenever real-matrix optimization
+        is active. When ``low_rank_obc=True`` and ``expand_low_rank=False``,
+        yields ``qtbm.bare_system_matrix`` directly (upper-triangular with
+        persistent ``indptr``/``indices`` buffers for direct-solver
+        symbolic analysis reuse, matching ``QTBM.run()``).
 
         Yields ``(None, None)`` if no modes are injected at ``energy``. All
         temporary ``DCSX`` data buffers are freed on exit.
@@ -288,9 +302,13 @@ class BenchmarkSystem:
                 del bare_expanded
                 bare_expanded = None
                 yield self.qtbm.system_matrix, rhs
-            else:
+            elif expand_low_rank:
                 self.qtbm.bare_system_matrix.free_data()
                 yield bare_expanded, rhs
+            else:
+                del bare_expanded
+                bare_expanded = None
+                yield self.qtbm.bare_system_matrix, rhs
         finally:
             if bare_expanded is not None:
                 del bare_expanded

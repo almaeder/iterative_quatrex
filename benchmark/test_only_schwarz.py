@@ -27,6 +27,7 @@ from common import (
     timed_preprocess,
 )
 from generate import BenchmarkSystem
+from plot_results import generate_plots
 
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
 from qttools import xp
@@ -58,6 +59,7 @@ def run_benchmark(
     restart: int = 100,
     maxiter: int = 100,
     warmup: bool = False,
+    save_plots: bool = True,
     save_partition_plots: bool = True,
     log_memory: bool = False,
 ) -> Path | None:
@@ -98,6 +100,10 @@ def run_benchmark(
     warmup : bool, optional
         If ``True``, performs one untimed warmup preprocess + solve on the
         first valid energy point to avoid first-call JIT/NCCL overhead.
+    save_plots : bool, optional
+        If ``True`` (default), generates Schwarz iteration and timing plots
+        on rank 0 into ``output_dir / device_name / "plots"`` at the end of
+        the run.
     save_partition_plots : bool, optional
         Whether to save overlapping partition visualization PNGs on rank 0.
     log_memory : bool, optional
@@ -118,6 +124,8 @@ def run_benchmark(
         if comm.rank == 0:
             print(f"Skipping missing device config: {config_path}", flush=True)
         return None
+
+    print("low_rank_obc ", low_rank_obc, flush=True)
 
     system = BenchmarkSystem.from_config(device_dir, low_rank_obc=low_rank_obc)
     subcomm = system.comm
@@ -325,6 +333,16 @@ def run_benchmark(
 
                     free_mempool()
 
+    sync_and_barrier(subcomm)
+    if save_plots and comm.rank == 0 and csv_path.exists():
+        written = generate_plots(
+            [csv_path],
+            out_dir=device_out_dir / "plots",
+            device_filter=system.name,
+            include_device_subdir=False,
+        )
+        print(f"Wrote {len(written)} plot(s) to {device_out_dir / 'plots'}", flush=True)
+
     return csv_path
 
 
@@ -347,8 +365,8 @@ def _parse_args() -> argparse.Namespace:
         help="Explicit list of energy points (eV).",
     )
     parser.add_argument("--e-min", type=float, default=0.6)
-    parser.add_argument("--e-max", type=float, default=1.0)
-    parser.add_argument("--n-energies", type=int, default=10)
+    parser.add_argument("--e-max", type=float, default=1.2)
+    parser.add_argument("--n-energies", type=int, default=5)
     obc_group = parser.add_mutually_exclusive_group()
     obc_group.add_argument(
         "--low-rank-obc",
@@ -367,7 +385,7 @@ def _parse_args() -> argparse.Namespace:
         "--overlap",
         type=float,
         nargs="+",
-        default=[5.0, 1.0],
+        default=[5.0],  # , 1.0],
         help="Overlap distances (Angstrom).",
     )
     parser.add_argument(
@@ -381,22 +399,33 @@ def _parse_args() -> argparse.Namespace:
         "--cap-strength",
         type=float,
         nargs="+",
-        default=[0.0, 0.125, 0.5],
+        default=[0.5],
         help="Quadratic CAP strengths (eV).",
     )
     parser.add_argument(
         "--chunk-size",
         type=_parse_chunk_size,
         nargs="+",
-        default=[None, 20],
+        default=[None],  # , 20],
         help="GMRES RHS chunk sizes (use 'none' for full block).",
     )
     parser.add_argument("--rtol", type=float, default=1e-6)
     parser.add_argument("--restart", type=int, default=100)
     parser.add_argument("--maxiter", type=int, default=100)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_ROOT)
-    parser.add_argument("--csv-path", type=Path, default=None)
+    parser.add_argument(
+        "--csv-path",
+        type=Path,
+        default=Path(
+            "/ritom/scratch/cscs/amaeder/tests_with_jiang/iterative_quatrex/benchmark/schwarz.csv"
+        ),
+    )
     parser.add_argument("--warmup", action="store_true")
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        help="Disable automatic plot generation at the end of the benchmark.",
+    )
     parser.add_argument("--no-partition-plot", action="store_true")
     parser.add_argument("--log-memory", action="store_true")
     return parser.parse_args()
@@ -408,6 +437,12 @@ if __name__ == "__main__":
     device_paths = args.devices or [
         Path(
             "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_2808a_29088o"
+        ),
+        Path(
+            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
+        ),
+        Path(
+            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
         ),
     ]
     energies = (
@@ -431,6 +466,7 @@ if __name__ == "__main__":
             restart=args.restart,
             maxiter=args.maxiter,
             warmup=args.warmup,
+            save_plots=not args.no_plot,
             save_partition_plots=not args.no_partition_plot,
             log_memory=args.log_memory,
         )

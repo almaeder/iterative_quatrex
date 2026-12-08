@@ -202,6 +202,34 @@ class BenchmarkRow:
 CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
 
 
+@dataclass
+class DirectBenchmarkRow:
+    """Flat CSV row recording one direct-solver energy solve and its timings."""
+
+    device: str
+    backend: str
+    solver: str
+    n_ranks: int
+    low_rank_obc: bool
+    matrix_dtype: str
+    matrix_property: str
+    matrix_view: str
+    reanalyzed: bool
+    energy: float
+    n_orbitals: int
+    nnz_local: int
+    rhs_cols: int
+    t_assemble: float
+    t_analyze: float
+    t_factorize: float
+    t_solve: float
+    t_total: float
+    max_rel_res: float
+
+
+DIRECT_CSV_FIELDNAMES = [f.name for f in fields(DirectBenchmarkRow)]
+
+
 def append_result_csv(csv_path: Path, row: BenchmarkRow) -> None:
     """Appends a ``BenchmarkRow`` to ``csv_path`` (rank 0 only)."""
     if comm.rank != 0:
@@ -210,6 +238,19 @@ def append_result_csv(csv_path: Path, row: BenchmarkRow) -> None:
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(asdict(row))
+
+
+def append_direct_result_csv(csv_path: Path, row: DirectBenchmarkRow) -> None:
+    """Appends a ``DirectBenchmarkRow`` to ``csv_path`` (rank 0 only)."""
+    if comm.rank != 0:
+        return
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=DIRECT_CSV_FIELDNAMES)
         if write_header:
             writer.writeheader()
         writer.writerow(asdict(row))
