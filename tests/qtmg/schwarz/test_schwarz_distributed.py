@@ -511,3 +511,67 @@ def test_distributed_block_gmres_integration(mode: str, precond_side: str):
 
     ref_schwarz.close()
     dist_schwarz.close()
+
+
+def test_real_matrix_with_complex_cap_schwarz_gmres():
+    """Real float64 DCSX + real RHS works with complex128 CAP Schwarz in BlockGMRES."""
+    _configure_block_comm(1)
+    a_real, op = _grid_problem(
+        nx=24, ny=2, partitions=(4, 1, 1), hops=1, dtype=xp.float64, seed=21
+    )
+    a_dcsx = DCSX.from_sparray(a_real)
+
+    rng = np.random.default_rng(22)
+    b_real = xp.asarray(rng.standard_normal((a_real.shape[0], 3)), dtype=xp.float64)
+    x_exact = xp.linalg.solve(a_real.toarray(), b_real)
+
+    with SchwarzPreconditioner(
+        op, SuperLU, cap_strength=0.5, mode="ras", dtype=xp.complex128
+    ) as precond:
+        precond.preprocess(a_dcsx)
+        solver = BlockGMRES(rtol=1e-10, restart=10, maxiter=50, precond_side="right")
+        x_sol, info = solver.solve(a_dcsx, b_real, M=precond)
+
+    assert info == 0
+    assert a_dcsx.dtype == xp.float64
+    assert x_sol.dtype == xp.complex128
+    xp.testing.assert_allclose(xp.real(x_sol), x_exact, atol=1e-9)
+    xp.testing.assert_allclose(xp.imag(x_sol), 0.0, atol=1e-9)
+
+
+@pytest.mark.mpi
+def test_distributed_real_matrix_with_complex_cap_schwarz_gmres():
+    """Distributed real float64 DCSX + real RHS works with complex128 CAP Schwarz."""
+    _configure_block_comm(comm.size)
+    a_real, op = _grid_problem(
+        nx=32, ny=2, partitions=(4, 1, 1), hops=1, dtype=xp.float64, seed=23
+    )
+    n = a_real.shape[0]
+    offsets = _row_offsets(n, comm.block.size)
+    start, end = int(offsets[comm.block.rank]), int(offsets[comm.block.rank + 1])
+
+    rng = np.random.default_rng(24)
+    b_full = xp.asarray(rng.standard_normal((n, 3)), dtype=xp.float64)
+    b_loc = b_full[start:end, :]
+    x_exact = xp.linalg.solve(a_real.toarray(), b_full)
+
+    a_dcsx = _distribute_matrix(a_real, "dcsx", offsets)
+    with SchwarzPreconditioner(
+        op,
+        SuperLU,
+        cap_strength=0.5,
+        mode="ras",
+        dtype=xp.complex128,
+        comm=comm.block,
+    ) as precond:
+        precond.preprocess(a_dcsx)
+        solver = BlockGMRES(
+            rtol=1e-10, restart=10, maxiter=50, precond_side="right", comm=comm.block
+        )
+        x_dist, info = solver.solve(a_dcsx, b_loc, M=precond)
+
+    assert info == 0
+    assert a_dcsx.dtype == xp.float64
+    assert x_dist.dtype == xp.complex128
+    xp.testing.assert_allclose(xp.real(x_dist), x_exact[start:end, :], atol=1e-9)
+    xp.testing.assert_allclose(xp.imag(x_dist), 0.0, atol=1e-9)

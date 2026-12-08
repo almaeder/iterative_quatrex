@@ -1,310 +1,300 @@
 # Copyright (c) 2024-2026 ETH Zurich and the authors of the quatrex package.
 
+"""QTBM-backed on-the-fly system matrix and RHS generator for benchmarks."""
+
+import re
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from qttools import NDArray, sparse, xp
-from quatrex.core.config import parse_config
-from quatrex.device import create_device
+from qttools import NDArray
+from qttools.comm import comm
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
+from qttools.utils.gpu_utils import free_mempool
+from quatrex.core.config import QuatrexConfig, parse_config, setup_context
+from quatrex.core.qtbm import QTBM
+from quatrex.device import QTBMDevice, create_device
 
 
-def _get_obc_result_info(obc_results):
-
-    num_injected = np.zeros(len(obc_results), dtype=np.int32)
-    num_reflected = np.zeros(len(obc_results), dtype=np.int32)
-    for i, obc_result in enumerate(obc_results.values()):
-        num_injected[i] = obc_result.injection[0].shape[1]
-        if obc_result.reflection is not None:
-            num_reflected[i] = obc_result.reflection[0].shape[1]
-
-    return num_injected, num_reflected
-
-
-def _assemble_rhs(obc_results, num_orbitals) -> NDArray:
-
-    num_injected, num_reflected = _get_obc_result_info(obc_results)
-
-    total_num_injected = num_injected.sum()
-    print("Total number of injected modes:", total_num_injected)
-
-    if total_num_injected == 0:
-        # This means we will be skipping the energy point.
-        return xp.zeros((num_orbitals, 0), dtype=xp.complex128, order="F")
-
-    rhs = xp.zeros(
-        (num_orbitals, total_num_injected),
-        dtype=xp.complex128,
-        order="F",
-    )
-
-    offsets_injected = np.hstack((0, np.cumsum(num_injected)))
-
-    # Add the injection vector in the contact elements of the rhs
-    for i, (contact, obc_result) in enumerate(obc_results.items()):
-        rhs[contact.orbital_indices, offsets_injected[i] : offsets_injected[i + 1]] = (
-            obc_result.injection[0]
+def expand_lattice(device: QTBMDevice, config: QuatrexConfig) -> np.ndarray:
+    """Returns the lattice vectors spanning the full partitioned device cell."""
+    lattice_vectors = np.array(device.lattice_vectors, dtype=float)
+    if config.device.construct_from_unit_cell:
+        transport_ind = "abc".index(config.device.transport_direction)
+        lattice_vectors[:, transport_ind] *= (
+            config.device.num_transport_cells
+            * config.device.neighbor_cell_cutoff[transport_ind]
         )
-
-    rhs = xp.asfortranarray(rhs)
-
-    return rhs
+    return lattice_vectors
 
 
-def generate_inputs(
-    config: Path,
-    energies: float | list[float],
-) -> tuple:
-    """Generate the inputs for the system solve in the QTBM model.
+def read_periodicity(config: QuatrexConfig) -> tuple[bool, bool, bool]:
+    """Reads periodic boundary conditions from ``structure.xyz`` if available."""
+    structure_file = config.input_dir / "structure.xyz"
+    if not structure_file.exists():
+        return (False, False, False)
+
+    with open(structure_file, "r", encoding="utf-8") as f:
+        f.readline()  # Skip atom count.
+        header = f.readline()
+
+    match = re.search(r'pbc="([^"]+)"', header)
+    if match is None:
+        return (False, False, False)
+
+    pbc = tuple(val.upper() in ("T", "TRUE", "1") for val in match.group(1).split())
+    if len(pbc) != 3:
+        raise ValueError(f"Expected 3 pbc entries in {structure_file}, got {len(pbc)}.")
+    return pbc
+
+
+class BenchmarkSystem:
+    """Wraps ``QTBM`` for on-the-fly distributed system matrix and RHS assembly.
+
+    Overrides ``block_comm_size`` to match the active MPI rank count (so all
+    energies are solved one by one across ``comm.block``), disables all
+    simulation outputs so existing files are never overwritten, skips
+    initializing the direct solver, and optionally overrides
+    ``config.qtbm.low_rank_obc``.
 
     Parameters
     ----------
-    config : Path
-        Path to the configuration file for quatrex.
-    energies : float | list[float]
-        Energies at which to generate the inputs. Can be a single float or a list of floats.
-
-    Returns
-    -------
-    tuple
-        A tuple containing the following elements:
-        - h : sparse matrix
-            The Hamiltonian matrix.
-        - s : sparse matrix
-            The overlap matrix.
-        - bare_systems : list of sparse matrices
-            The bare system matrices for each energy.
-        - sigmas : list of lists of sparse matrices
-            The self-energy matrices for each contact and energy.
-        - full_systems : list of sparse matrices
-            The full system matrices for each energy.
-        - rhs_list : list of NDArray
-            The right-hand side vectors for each energy.
+    name : str
+        Human-readable device name (typically the device directory name).
+    config : QuatrexConfig
+        Parsed and benchmark-configured ``QuatrexConfig``.
+    device : QTBMDevice
+        Constructed ``QTBMDevice``.
+    qtbm : QTBM
+        ``QTBM`` instance initialized with ``init_solver=False``.
 
     """
 
-    if not isinstance(energies, list):
-        energies = [energies]
+    def __init__(
+        self,
+        name: str,
+        config: QuatrexConfig,
+        device: QTBMDevice,
+        qtbm: QTBM,
+    ) -> None:
+        self.name = name
+        self.config = config
+        self.device = device
+        self.qtbm = qtbm
+        self.transport_direction = "abc".index(config.device.transport_direction)
+        self.lattice_vectors = expand_lattice(device, config)
+        self.periodic = read_periodicity(config)
 
-    config = parse_config(config)
-    # setup_context(config)
+    @classmethod
+    def from_config(
+        cls,
+        device_or_config: Path,
+        *,
+        low_rank_obc: bool | None = None,
+        block_comm_size: int | None = None,
+    ) -> "BenchmarkSystem":
+        """Loads a device and initializes ``QTBM`` for benchmarking.
 
-    if config.qtbm.low_rank_obc:
-        # Low rank means here that the rank is even lower than the
-        # contact size since we ignore certain incoming modes.
-        raise ValueError("Low rank obc is not supported in this simple test script")
+        Parameters
+        ----------
+        device_or_config : Path
+            Path to a device directory (containing ``quatrex_config.toml``)
+            or directly to a TOML configuration file.
+        low_rank_obc : bool, optional
+            If provided, overrides ``config.qtbm.low_rank_obc``.
+        block_comm_size : int, optional
+            Number of ranks in ``comm.block``. Defaults to ``comm.size`` so
+            all ranks collaborate on each energy point sequentially.
 
-    device = create_device(config)
+        Returns
+        -------
+        BenchmarkSystem
+            Ready-to-use on-the-fly system generator.
 
-    for contact in device.contacts:
-        ny, nz = contact.transverse_repetition_grid
-        if contact.transport_repetitions != 1:
-            raise ValueError(
-                "This simple test script only supports contacts with "
-                "transport repetition of 1.\n"
-                f"The contact {contact.name} has transport repetition of {contact.transport_repetitions}"
-            )
-
-        if ny != 1 or nz != 1:
-            raise ValueError(
-                "This simple test script only supports contacts with "
-                "transverse repetition grid of (1, 1).\n"
-                f"The contact {contact.name} has transverse repetition grid of ({ny}, {nz})"
-            )
-
-    # produce gamma hamiltonian
-    h = None
-    for r, h_r in device.hamiltonians.items():
-        if h is None:
-            h = h_r
+        """
+        device_or_config = Path(device_or_config)
+        if device_or_config.is_dir():
+            config_path = device_or_config / "quatrex_config.toml"
+            name = device_or_config.name
         else:
-            h += h_r
-    h = h + h.conj().T - sparse.diags(h.diagonal())
+            config_path = device_or_config
+            name = device_or_config.parent.name
 
-    s = None
-    for r, s_r in device.overlap_matrices.items():
-        if s is None:
-            s = s_r
-        else:
-            s += s_r
-    s = s + s.conj().T - sparse.diags(s.diagonal())
+        if not config_path.exists():
+            raise FileNotFoundError(f"Missing device config: {config_path}")
 
-    bare_systems = []
-    rhs_list = []
-    sigmas = []
-    full_systems = []
-    for energy in energies:
+        config = parse_config(config_path)
 
-        bare_system = (
-            energy * s
-            - h
-            - 0.5
-            * (
-                s.multiply(device.potential[:, xp.newaxis])
-                + s.multiply(device.potential[xp.newaxis, :])
-            )
+        # Solve energies sequentially using all ranks in comm.block.
+        config.compute.comm.block_comm_size = (
+            comm.size if block_comm_size is None else int(block_comm_size)
         )
 
-        obc_results = {}
-        for contact in device.contacts:
-            obc_results[contact] = contact.compute_boundary(
-                bare_system,
-                False,
-                [0.0, 0.0, 0.0],
-                return_modes_only=False,
-            )
+        # Allow overriding low_rank_obc from the benchmark script.
+        if low_rank_obc is not None:
+            config.qtbm.low_rank_obc = bool(low_rank_obc)
 
-        rhs = _assemble_rhs(obc_results, bare_system.shape[0])
+        # Disable all QTBM observable allocations and outputs.
+        config.outputs.transmission = False
+        config.outputs.contact_current = False
+        config.outputs.qtbm_electron_ldos = False
+        config.outputs.excess_electron_density = False
+        config.outputs.excess_hole_density = False
 
-        if rhs.size == 0:
-            warnings.warn(
-                f"Skipping energy {energy} eV since no modes are injected from the contacts."
-            )
-            bare_systems.append(None)
-            rhs_list.append(None)
-            sigmas.append(None)
-            full_systems.append(None)
-            continue
+        setup_context(config)
+        device = create_device(config)
+        qtbm = QTBM(config, device, init_solver=False)
 
-        bare_systems.append(bare_system)
-        rhs_list.append(rhs)
+        return cls(name=name, config=config, device=device, qtbm=qtbm)
 
-        full_system = bare_system.copy()
+    @property
+    def comm(self) -> _SubCommunicator:
+        """Row-distribution subcommunicator (``comm.block``)."""
+        return comm.block
 
-        sig = []
-        for contact, obc_result in obc_results.items():
-            for k_t, sigma_obc in obc_result.sigma_obc_k.items():
-                sig.append(sigma_obc[0, :, :])
-                # full_system[contact.orbital_indices, :][:, contact.orbital_indices] -= sigma_obc[0, :, :]
-                idx = contact.orbital_indices
-                full_system[np.ix_(idx, idx)] -= sigma_obc[0, :, :]
+    @property
+    def low_rank_obc(self) -> bool:
+        """Whether low-rank OBC mode is active."""
+        return bool(self.qtbm.low_rank_obc)
 
-        full_systems.append(full_system)
+    @property
+    def system_matrix_is_real(self) -> bool:
+        """Whether the assembled system matrix uses ``float64``."""
+        return bool(self.qtbm.system_matrix_is_real)
 
-        if len(sig) != 2:
-            raise ValueError("This simple test script only supports two contacts.")
+    @property
+    def n_orbitals(self) -> int:
+        """Total number of orbitals in the device."""
+        return int(self.device.num_orbitals)
 
-        sigmas.append(sig)
+    @property
+    def orbital_coordinates(self) -> Any:
+        """Global orbital coordinates of shape ``(n_orbitals, 3)``."""
+        return self.device.orbital_coordinates
 
-    return h, s, bare_systems, sigmas, full_systems, rhs_list, device
+    @contextmanager
+    def sparsity_graph(
+        self,
+        kpoint: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> Iterator[DCSX]:
+        """Yields an expanded row-block ``DCSX`` with the device sparsity graph.
 
+        Suitable for passing directly to ``verify_partition(..., graph=..., comm=...)``.
+        The temporary buffer is freed automatically on exit.
+        """
+        kpt = np.asarray(kpoint, dtype=np.float64)
+        expanded: DCSX | None = None
+        try:
+            self.qtbm.bare_system_matrix.allocate_data()
+            self.qtbm._assemble_bare_system_matrix(kpt, 0.0)
+            expanded = self.qtbm.bare_system_matrix.expand_symmetry()
+            self.qtbm.bare_system_matrix.free_data()
+            yield expanded
+        finally:
+            if expanded is not None:
+                del expanded
+            self.qtbm.bare_system_matrix.free_data()
+            free_mempool()
 
-def generate_device(
-    config: Path,
-) -> tuple:
+    def assemble_h_eff_and_s(
+        self,
+        kpoint: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> tuple[DCSX, DCSX]:
+        """Assembles full (unsymmetrized) row-block ``(H_eff, S)`` matrices.
 
-    config = parse_config(config)
-    # setup_context(config)
+        Here ``H_eff = H + 0.5 * (V S + S V)`` so that
+        ``bare_system(E) = E * S - H_eff``.
+        """
+        kpt = np.asarray(kpoint, dtype=np.float64)
+        try:
+            self.qtbm.bare_system_matrix.allocate_data()
+            self.qtbm.bare_system_matrix.data[:] = 0
+            self.qtbm._add_quantity_to_bare(self.device.overlap_matrices, kpt)
+            s_full = self.qtbm.bare_system_matrix.expand_symmetry()
 
-    if config.qtbm.low_rank_obc:
-        # Low rank means here that the rank is even lower than the
-        # contact size since we ignore certain incoming modes.
-        raise ValueError("Low rank obc is not supported in this simple test script")
+            self.qtbm._assemble_bare_system_matrix(kpt, 0.0)
+            self.qtbm.bare_system_matrix.data *= -1.0
+            h_eff_full = self.qtbm.bare_system_matrix.expand_symmetry()
+            return h_eff_full, s_full
+        finally:
+            self.qtbm.bare_system_matrix.free_data()
+            free_mempool()
 
-    device = create_device(config)
+    @contextmanager
+    def assemble_energy(
+        self,
+        energy: float,
+        kpoint: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> Iterator[tuple[DCSX | None, NDArray | None]]:
+        """Assembles the full row-block system matrix and local RHS on the fly.
 
-    for contact in device.contacts:
-        ny, nz = contact.transverse_repetition_grid
-        if contact.transport_repetitions != 1:
-            raise ValueError(
-                "This simple test script only supports contacts with "
-                "transport repetition of 1.\n"
-                f"The contact {contact.name} has transport repetition of {contact.transport_repetitions}"
-            )
+        Uses ``QTBM`` directly to compute the bare system matrix, contact
+        OBCs, RHS, and (when ``not low_rank_obc``) self-energy insertion.
+        When ``low_rank_obc=True``, yields the expanded full
+        (``symmetry=None``) bare system matrix—preserving ``float64`` storage
+        whenever real-matrix optimization is active.
 
-        if ny != 1 or nz != 1:
-            raise ValueError(
-                "This simple test script only supports contacts with "
-                "transverse repetition grid of (1, 1).\n"
-                f"The contact {contact.name} has transverse repetition grid of ({ny}, {nz})"
-            )
+        Yields ``(None, None)`` if no modes are injected at ``energy``. All
+        temporary ``DCSX`` data buffers are freed on exit.
+        """
+        kpt = np.asarray(kpoint, dtype=np.float64)
+        bare_expanded: DCSX | None = None
+        used_system_matrix = False
+        try:
+            self.qtbm.bare_system_matrix.allocate_data()
+            self.qtbm._assemble_bare_system_matrix(kpt, float(energy))
 
-    # produce gamma hamiltonian
-    h = None
-    for r, h_r in device.hamiltonians.items():
-        if h is None:
-            h = h_r
-        else:
-            h += h_r
-    h = h + h.conj().T - sparse.diags(h.diagonal())
+            obc_results = {}
+            free_mempool()
 
-    s = None
-    for r, s_r in device.overlap_matrices.items():
-        if s is None:
-            s = s_r
-        else:
-            s += s_r
-    s = s + s.conj().T - sparse.diags(s.diagonal())
+            bare_expanded = self.qtbm.bare_system_matrix.expand_symmetry()
+            for contact in self.device.contacts:
+                obc_result = contact.compute_boundary(
+                    bare_expanded,
+                    list(kpt * 2 * np.pi),
+                    return_modes_only=self.qtbm.low_rank_obc,
+                )
+                if obc_result is not None:
+                    obc_results[contact] = obc_result
 
-    return h, s, device
+            rhs = self.qtbm._assemble_rhs(obc_results, energy_ind=0)
 
+            if rhs.size == 0:
+                if comm.rank == 0:
+                    warnings.warn(
+                        f"Skipping energy {energy} eV since no modes are injected "
+                        f"from the contacts."
+                    )
+                yield None, None
+                return
 
-def generate_system(
-    device,
-    h,
-    s,
-    energies: float | list[float],
-) -> tuple:
+            if not self.qtbm.low_rank_obc:
+                self.qtbm.bare_system_matrix.free_data()
 
-    if not isinstance(energies, list):
-        energies = [energies]
-
-    bare_systems = []
-    rhs_list = []
-    sigmas = []
-    full_systems = []
-    for energy in energies:
-
-        bare_system = (
-            energy * s
-            - h
-            - 0.5
-            * (
-                s.multiply(device.potential[:, xp.newaxis])
-                + s.multiply(device.potential[xp.newaxis, :])
-            )
-        )
-
-        obc_results = {}
-        for contact in device.contacts:
-            obc_results[contact] = contact.compute_boundary(
-                bare_system,
-                False,
-                [0.0, 0.0, 0.0],
-                return_modes_only=False,
-            )
-
-        rhs = _assemble_rhs(obc_results, bare_system.shape[0])
-
-        if rhs.size == 0:
-            warnings.warn(
-                f"Skipping energy {energy} eV since no modes are injected from the contacts."
-            )
-            bare_systems.append(None)
-            rhs_list.append(None)
-            sigmas.append(None)
-            full_systems.append(None)
-            continue
-
-        bare_systems.append(bare_system)
-        rhs_list.append(rhs)
-
-        full_system = bare_system.copy()
-
-        sig = []
-        for contact, obc_result in obc_results.items():
-            for k_t, sigma_obc in obc_result.sigma_obc_k.items():
-                sig.append(sigma_obc[0, :, :])
-                # full_system[contact.orbital_indices, :][:, contact.orbital_indices] -= sigma_obc[0, :, :]
-                idx = contact.orbital_indices
-                full_system[np.ix_(idx, idx)] -= sigma_obc[0, :, :]
-
-        full_systems.append(full_system)
-
-        if len(sig) != 2:
-            raise ValueError("This simple test script only supports two contacts.")
-
-        sigmas.append(sig)
-
-    return bare_systems, sigmas, full_systems, rhs_list
+                self.qtbm.system_matrix.allocate_data()
+                self.qtbm.system_matrix.data = 0.0
+                used_system_matrix = True
+                cache_id = id(self.qtbm.bare_system_matrix)
+                self.qtbm.system_matrix.add_(bare_expanded, cache_id=cache_id)
+                self.qtbm._add_sigma_to_system_matrix(
+                    obc_results=obc_results,
+                    energy_ind=0,
+                )
+                del bare_expanded
+                bare_expanded = None
+                yield self.qtbm.system_matrix, rhs
+            else:
+                self.qtbm.bare_system_matrix.free_data()
+                yield bare_expanded, rhs
+        finally:
+            if bare_expanded is not None:
+                del bare_expanded
+            self.qtbm.bare_system_matrix.free_data()
+            if used_system_matrix:
+                self.qtbm.system_matrix.free_data()
+            free_mempool()

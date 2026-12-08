@@ -1,8 +1,10 @@
 # Copyright (c) 2024-2026 ETH Zurich and the authors of the quatrex package.
 
-"""Benchmark single-level Overlapping Schwarz + Block GMRES using qtmg."""
+"""Benchmark single-level Overlapping Schwarz + Block GMRES (serial & distributed)."""
 
+import argparse
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -12,16 +14,32 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import (
+    DEFAULT_OUTPUT_ROOT,
+    BenchmarkRow,
+    append_result_csv,
     build_verified_partition,
     default_solver_factory,
-    load_and_stage_device,
-    plot_sweep_results,
+    max_time_across_ranks,
+    prepare_rhs_for_precond,
+    print_memory_usage,
     solve_energy_point,
+    sync_and_barrier,
+    timed_preprocess,
 )
+from generate import BenchmarkSystem
 
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
+from qttools import xp
+from qttools.comm import comm
+from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool
 from qttools.wave_function_solver.solver import WFSolver
+
+
+def _parse_chunk_size(val: str) -> int | None:
+    if val.strip().lower() in ("none", "all", "0"):
+        return None
+    return int(val)
 
 
 def run_benchmark(
@@ -32,114 +50,387 @@ def run_benchmark(
     cap_strengths: Sequence[float],
     chunk_sizes: Sequence[int | None],
     *,
+    low_rank_obc: bool | None = None,
     solver_factory: Callable[[], WFSolver] | None = None,
+    output_dir: Path = DEFAULT_OUTPUT_ROOT,
+    csv_path: Path | None = None,
     rtol: float = 1e-6,
     restart: int = 100,
     maxiter: int = 100,
-    log_memory: bool = True,
-) -> None:
-    """Runs the Schwarz + Block GMRES benchmark for a single device."""
-    loaded = load_and_stage_device(
-        device_dir,
-        energies,
-        profiler_prefix="only_schwarz_benchmark",
+    warmup: bool = False,
+    save_partition_plots: bool = True,
+    log_memory: bool = False,
+) -> Path | None:
+    """Runs the distributed Schwarz + Block GMRES benchmark for a single device.
+
+    Parameters
+    ----------
+    device_dir : Path
+        Path to the device directory (containing ``quatrex_config.toml``)
+        or directly to the TOML config file.
+    energies : Sequence[float]
+        Energy points (eV) to assemble and solve on the fly.
+    overlap_distances : Sequence[float]
+        Overlap distances (in Angstrom) to sweep.
+    domain_sizes : Sequence[float]
+        Target transport-axis subdomain lengths (in Angstrom) to sweep.
+    cap_strengths : Sequence[float]
+        Quadratic CAP strengths (eV) to sweep.
+    chunk_sizes : Sequence[int | None]
+        Block GMRES RHS chunk sizes (``None`` solves all columns at once).
+    low_rank_obc : bool, optional
+        If provided, overrides ``config.qtbm.low_rank_obc``.
+    solver_factory : Callable[[], WFSolver], optional
+        Factory returning subdomain direct solvers. Defaults to ``cuDSS`` on
+        CuPy and ``SuperLU`` on NumPy.
+    output_dir : Path, optional
+        Root output directory for CSV results, partition plots, and profiler
+        logs (never writes into the device directory).
+    csv_path : Path, optional
+        Explicit path for the output CSV file. Defaults to a descriptive
+        filename under ``output_dir / device_name``.
+    rtol : float, optional
+        Relative GMRES convergence tolerance.
+    restart : int, optional
+        GMRES restart parameter.
+    maxiter : int, optional
+        Maximum number of GMRES outer cycles.
+    warmup : bool, optional
+        If ``True``, performs one untimed warmup preprocess + solve on the
+        first valid energy point to avoid first-call JIT/NCCL overhead.
+    save_partition_plots : bool, optional
+        Whether to save overlapping partition visualization PNGs on rank 0.
+    log_memory : bool, optional
+        Whether to print host/GPU memory usage around solves.
+
+    Returns
+    -------
+    Path or None
+        Path to the written CSV file, or ``None`` if the device config does
+        not exist.
+
+    """
+    device_dir = Path(device_dir)
+    config_path = (
+        device_dir / "quatrex_config.toml" if device_dir.is_dir() else device_dir
     )
-    if loaded is None:
-        return
-    staged, profiler = loaded
+    if not config_path.exists():
+        if comm.rank == 0:
+            print(f"Skipping missing device config: {config_path}", flush=True)
+        return None
+
+    system = BenchmarkSystem.from_config(device_dir, low_rank_obc=low_rank_obc)
+    subcomm = system.comm
+    backend = xp.__name__
+
+    device_out_dir = Path(output_dir) / system.name
+    if comm.rank == 0:
+        device_out_dir.mkdir(parents=True, exist_ok=True)
+    sync_and_barrier(subcomm)
+
+    obc_tag = "lowrank" if system.low_rank_obc else "fullobc"
+    if csv_path is None:
+        csv_path = (
+            device_out_dir
+            / f"schwarz_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.csv"
+        )
+    else:
+        csv_path = Path(csv_path)
+
+    profiler = Profiler()
+    profiler.set_parameters(
+        print_path=device_out_dir
+        / f"only_schwarz_benchmark_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.out",
+    )
 
     wf_solver_factory = (
         default_solver_factory() if solver_factory is None else solver_factory
     )
 
+    # Build and verify all (overlap, domain_size) partitions and redistributors once.
+    partition_configs = []
     for overlap in overlap_distances:
         for domain_size in domain_sizes:
-            partitions, overlapping = build_verified_partition(
-                staged, domain_size, overlap
+            partitions, overlapping, redistributor = build_verified_partition(
+                system,
+                domain_size,
+                overlap,
+                save_plot=save_partition_plots,
+                plot_path=device_out_dir,
+            )
+            partition_configs.append(
+                (overlap, domain_size, partitions, overlapping, redistributor)
             )
 
-            for chunk_size in chunk_sizes:
+    warmed_up = not warmup
+
+    # Energy-outer loop: assemble each energy's OBC + DCSX system matrix once on the fly.
+    for energy in [float(e) for e in energies]:
+        sync_and_barrier(subcomm)
+        t_asm0 = time.perf_counter()
+        with system.assemble_energy(energy) as (a_mat, rhs):
+            sync_and_barrier(subcomm)
+            t_assemble = max_time_across_ranks(time.perf_counter() - t_asm0, subcomm)
+
+            if a_mat is None or rhs is None:
+                continue
+
+            if not warmed_up:
+                _, _, _, w_ov, w_redist = partition_configs[0]
+                w_cap = float(cap_strengths[0])
+                w_complex = (w_cap != 0.0) or (not system.system_matrix_is_real)
+                w_dtype = xp.complex128 if w_complex else xp.float64
+                w_rhs = prepare_rhs_for_precond(
+                    rhs,
+                    system_matrix_is_real=system.system_matrix_is_real,
+                    precond_is_complex=w_complex,
+                )
+                with SchwarzPreconditioner(
+                    w_ov,
+                    wf_solver_factory,
+                    cap_strength=w_cap,
+                    mode="ras",
+                    dtype=w_dtype,
+                    redistributor=w_redist,
+                ) as w_precond:
+                    w_precond.preprocess(a_mat)
+                    solve_energy_point(
+                        a_mat,
+                        w_rhs,
+                        w_precond,
+                        energy=energy,
+                        n_global_rows=system.n_orbitals,
+                        subcomm=subcomm,
+                        rtol=rtol,
+                        restart=min(restart, 5),
+                        maxiter=1,
+                        chunk_size=chunk_sizes[0],
+                        t_pre=0.0,
+                        t_assemble=0.0,
+                    )
+                free_mempool()
+                warmed_up = True
+
+            for (
+                overlap,
+                domain_size,
+                partitions,
+                overlapping,
+                redistributor,
+            ) in partition_configs:
                 for cap_strength in cap_strengths:
-                    results = []
+                    cap_val = float(cap_strength)
+                    precond_is_complex = (cap_val != 0.0) or (
+                        not system.system_matrix_is_real
+                    )
+                    precond_dtype = xp.complex128 if precond_is_complex else xp.float64
+
+                    rhs_work = prepare_rhs_for_precond(
+                        rhs,
+                        system_matrix_is_real=system.system_matrix_is_real,
+                        precond_is_complex=precond_is_complex,
+                    )
 
                     with SchwarzPreconditioner(
                         overlapping,
                         wf_solver_factory,
-                        cap_strength=cap_strength,
+                        cap_strength=cap_val,
                         mode="ras",
+                        dtype=precond_dtype,
+                        redistributor=redistributor,
                     ) as precond:
-                        for energy, a_host, rhs_host in zip(
-                            staged.energies, staged.host_systems, staged.host_rhs
-                        ):
-                            if a_host is None or rhs_host is None:
-                                continue
+                        if log_memory:
+                            print_memory_usage(
+                                f"Before schwarz preprocess, E={energy:.3f} eV",
+                                only_zero_rank=True,
+                            )
 
+                        t_pre = timed_preprocess(
+                            precond,
+                            a_mat,
+                            subcomm=subcomm,
+                            profiler=profiler,
+                            label=f"schwarz preprocess, energy={energy}",
+                        )
+
+                        if log_memory:
+                            print_memory_usage(
+                                f"After schwarz preprocess, E={energy:.3f} eV",
+                                only_zero_rank=True,
+                            )
+
+                        for chunk_size in chunk_sizes:
                             res = solve_energy_point(
-                                a_host,
-                                rhs_host,
+                                a_mat,
+                                rhs_work,
                                 precond,
                                 energy=energy,
+                                n_global_rows=system.n_orbitals,
+                                subcomm=subcomm,
                                 rtol=rtol,
                                 restart=restart,
                                 maxiter=maxiter,
                                 chunk_size=chunk_size,
+                                t_pre=t_pre,
+                                t_assemble=t_assemble,
                                 profiler=profiler,
-                                pre_label="schwarz preprocess",
                                 log_memory=log_memory,
                             )
 
-                            print(
-                                f"[{staged.name}] E={res.energy:.3f} eV | "
-                                f"splits={partitions} ov={overlap} cap={cap_strength} "
-                                f"chunk={chunk_size} | "
-                                f"rhs_cols={res.rhs_cols} converged={res.converged} "
-                                f"chunk_iters={res.chunk_iters} max_iters={res.max_iters} "
-                                f"matvecs={res.total_matvecs} "
-                                f"max_rel_res={res.max_rel_res:.3e} "
-                                f"(pre={res.t_pre:.2f}s, solve={res.t_solve:.2f}s)",
-                                flush=True,
+                            row = BenchmarkRow(
+                                device=system.name,
+                                backend=backend,
+                                n_ranks=subcomm.size,
+                                low_rank_obc=system.low_rank_obc,
+                                matrix_dtype=str(xp.dtype(a_mat.dtype)),
+                                precond_dtype=str(xp.dtype(precond_dtype)),
+                                energy=res.energy,
+                                domain_size=float(domain_size),
+                                overlap=float(overlap),
+                                partitions="x".join(str(p) for p in partitions),
+                                n_domains=overlapping.n_domains,
+                                cap_strength=cap_val,
+                                chunk_size=(
+                                    "None" if chunk_size is None else str(chunk_size)
+                                ),
+                                rhs_cols=res.rhs_cols,
+                                converged=res.converged,
+                                chunk_iters=";".join(str(i) for i in res.chunk_iters),
+                                max_iters=res.max_iters,
+                                total_matvecs=res.total_matvecs,
+                                max_rel_res=res.max_rel_res,
+                                t_assemble=res.t_assemble,
+                                t_pre=res.t_pre,
+                                t_solve=res.t_solve,
                             )
-                            results.append(res)
+                            append_result_csv(csv_path, row)
+
+                            if comm.rank == 0:
+                                print(
+                                    f"[{system.name} | {backend} r={subcomm.size} "
+                                    f"obc={obc_tag}] E={res.energy:.3f} eV | "
+                                    f"splits={partitions} ov={overlap} cap={cap_val} "
+                                    f"chunk={chunk_size} | "
+                                    f"A={xp.dtype(a_mat.dtype)} M={xp.dtype(precond_dtype)} "
+                                    f"rhs_cols={res.rhs_cols} converged={res.converged} "
+                                    f"chunk_iters={res.chunk_iters} "
+                                    f"max_iters={res.max_iters} "
+                                    f"matvecs={res.total_matvecs} "
+                                    f"max_rel_res={res.max_rel_res:.3e} "
+                                    f"(asm={res.t_assemble:.2f}s, "
+                                    f"pre={res.t_pre:.2f}s, "
+                                    f"solve={res.t_solve:.2f}s)",
+                                    flush=True,
+                                )
 
                     free_mempool()
 
-                    plot_sweep_results(
-                        results,
-                        title=(
-                            f"{staged.name}: splits={partitions}, overlap={overlap} Å, "
-                            f"cap={cap_strength} eV, chunk={chunk_size}"
-                        ),
-                        output_path=(
-                            staged.plot_path
-                            / f"cap_schwarz_iterations_dom{domain_size}_ov{overlap}_cap{cap_strength}_{chunk_size}.png"
-                        ),
-                    )
+    return csv_path
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Distributed Overlapping Schwarz + Block GMRES benchmark."
+    )
+    parser.add_argument(
+        "--device",
+        type=Path,
+        action="append",
+        dest="devices",
+        help="Device directory or quatrex_config.toml path (repeatable).",
+    )
+    parser.add_argument(
+        "--energies",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Explicit list of energy points (eV).",
+    )
+    parser.add_argument("--e-min", type=float, default=0.6)
+    parser.add_argument("--e-max", type=float, default=1.0)
+    parser.add_argument("--n-energies", type=int, default=10)
+    obc_group = parser.add_mutually_exclusive_group()
+    obc_group.add_argument(
+        "--low-rank-obc",
+        dest="low_rank_obc",
+        action="store_true",
+        default=None,
+        help="Override config.qtbm.low_rank_obc = True.",
+    )
+    obc_group.add_argument(
+        "--no-low-rank-obc",
+        dest="low_rank_obc",
+        action="store_false",
+        help="Override config.qtbm.low_rank_obc = False.",
+    )
+    parser.add_argument(
+        "--overlap",
+        type=float,
+        nargs="+",
+        default=[5.0, 1.0],
+        help="Overlap distances (Angstrom).",
+    )
+    parser.add_argument(
+        "--domain-size",
+        type=float,
+        nargs="+",
+        default=[25.0],
+        help="Target subdomain lengths along transport axis (Angstrom).",
+    )
+    parser.add_argument(
+        "--cap-strength",
+        type=float,
+        nargs="+",
+        default=[0.0, 0.125, 0.5],
+        help="Quadratic CAP strengths (eV).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=_parse_chunk_size,
+        nargs="+",
+        default=[None, 20],
+        help="GMRES RHS chunk sizes (use 'none' for full block).",
+    )
+    parser.add_argument("--rtol", type=float, default=1e-6)
+    parser.add_argument("--restart", type=int, default=100)
+    parser.add_argument("--maxiter", type=int, default=100)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--csv-path", type=Path, default=None)
+    parser.add_argument("--warmup", action="store_true")
+    parser.add_argument("--no-partition-plot", action="store_true")
+    parser.add_argument("--log-memory", action="store_true")
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    test_device_paths = [
-        # Path(
-        #     "/ritom/scratch/cscs/amaeder/tests_with_jiang/iterative_quatrex/examples/cp2k/graphene/qtbm"
-        # ),
+    args = _parse_args()
+
+    device_paths = args.devices or [
         Path(
             "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_2808a_29088o"
         ),
-        # Path(
-        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
-        # ),
-        # Path(
-        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
-        # ),
     ]
+    energies = (
+        args.energies
+        if args.energies is not None
+        else [float(e) for e in np.linspace(args.e_min, args.e_max, args.n_energies)]
+    )
 
-    test_energies = [float(e) for e in np.linspace(0.6, 1, 10)]
-
-    for path in test_device_paths:
+    for path in device_paths:
         run_benchmark(
             path,
-            energies=test_energies,
-            overlap_distances=[5.0, 1.0],
-            domain_sizes=[25.0],
-            cap_strengths=[0.0, 0.125, 0.5],
-            chunk_sizes=[None, 20],
+            energies=energies,
+            overlap_distances=args.overlap,
+            domain_sizes=args.domain_size,
+            cap_strengths=args.cap_strength,
+            chunk_sizes=args.chunk_size,
+            low_rank_obc=args.low_rank_obc,
+            output_dir=args.output_dir,
+            csv_path=args.csv_path,
+            rtol=args.rtol,
+            restart=args.restart,
+            maxiter=args.maxiter,
+            warmup=args.warmup,
+            save_partition_plots=not args.no_partition_plot,
+            log_memory=args.log_memory,
         )

@@ -575,12 +575,14 @@ class BlockGMRES:
             def apply_a(x: NDArray) -> NDArray:
                 return _apply_op(A, x)
 
+        dtypes = [b_2d.dtype]
+        if hasattr(A, "dtype"):
+            dtypes.append(A.dtype)
+        if M is not None and hasattr(M, "dtype"):
+            dtypes.append(M.dtype)
+
         if x0 is None:
-            dtype = (
-                xp.result_type(A.dtype, b_2d.dtype)
-                if hasattr(A, "dtype")
-                else b_2d.dtype
-            )
+            dtype = xp.result_type(*dtypes)
             x_2d = xp.zeros((n_local, m), dtype=dtype)
         else:
             x0_arr = xp.asarray(x0)
@@ -588,11 +590,8 @@ class BlockGMRES:
                 raise ValueError(
                     f"x0 shape {x0_arr.shape} does not match b shape {b_arr.shape}."
                 )
-            dtype = xp.result_type(
-                A.dtype if hasattr(A, "dtype") else b_2d.dtype,
-                b_2d.dtype,
-                x0_arr.dtype,
-            )
+            dtypes.append(x0_arr.dtype)
+            dtype = xp.result_type(*dtypes)
             x_2d = (x0_arr[:, None] if is_1d else x0_arr).astype(dtype, copy=True)
 
         b_2d = b_2d.astype(dtype, copy=False)

@@ -92,7 +92,13 @@ class QTBM(TransportSolver):
 
     """
 
-    def __init__(self, config: QuatrexConfig, device: QTBMDevice) -> None:
+    def __init__(
+        self,
+        config: QuatrexConfig,
+        device: QTBMDevice,
+        *,
+        init_solver: bool = True,
+    ) -> None:
         """Initializes the QTBM solver."""
 
         self.device = device
@@ -172,23 +178,27 @@ class QTBM(TransportSolver):
 
         self.system_matrix_is_real = system_matrix_dtype == xp.dtype("float64")
 
-        local_rows = (
-            int(self.device.row_offsets[comm.block.rank]),
-            int(self.device.row_offsets[comm.block.rank + 1]),
-        )
-        solver_options: dict[str, Any] = {}
-        if self.config.electron.solver.petsc_options is not None:
-            solver_options["petsc_options"] = self.config.electron.solver.petsc_options
+        self._solver: WFSolver | None = None
+        if init_solver:
+            local_rows = (
+                int(self.device.row_offsets[comm.block.rank]),
+                int(self.device.row_offsets[comm.block.rank + 1]),
+            )
+            solver_options: dict[str, Any] = {}
+            if self.config.electron.solver.petsc_options is not None:
+                solver_options["petsc_options"] = (
+                    self.config.electron.solver.petsc_options
+                )
 
-        self._solver: WFSolver = configure_solver(
-            self.config.electron.solver.direct_solver,
-            matrix_dtype=system_matrix_dtype,
-            matrix_property=system_matrix_property,
-            matrix_view=system_matrix_view,
-            comm=comm.block,
-            local_rows=local_rows,
-            solver_options=solver_options,
-        )
+            self._solver = configure_solver(
+                self.config.electron.solver.direct_solver,
+                matrix_dtype=system_matrix_dtype,
+                matrix_property=system_matrix_property,
+                matrix_view=system_matrix_view,
+                comm=comm.block,
+                local_rows=local_rows,
+                solver_options=solver_options,
+            )
 
         self._allocate_bare_system_matrix(bare_system_matrix_dtype.type)
         if not self.low_rank_obc:
@@ -242,6 +252,7 @@ class QTBM(TransportSolver):
             allocate=False,
             dtype=bare_system_matrix_dtype,
         )
+
     # TODO: Investigate performance of the system matrix allocation
     @profiler.profile("QTBM: Allocate system matrix", level="debug")
     def _allocate_system_matrix(
