@@ -210,6 +210,47 @@ CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
 
 
 @dataclass
+class TwoLevelBenchmarkRow:
+    """Flat CSV row recording one two-level benchmark solve and its configuration."""
+
+    device: str
+    backend: str
+    n_ranks: int
+    low_rank_obc: bool
+    matrix_dtype: str
+    precond_dtype: str
+    energy: float
+    sample: int
+    reanalyzed: bool
+    domain_size: float
+    overlap: float
+    partitions: str
+    n_domains: int
+    cap_strength: float
+    n_modes: int
+    n_coarse: int
+    restriction: str
+    two_level_mode: str
+    chunk_size: str
+    rhs_cols: int
+    converged: bool
+    chunk_iters: str
+    max_iters: int
+    total_matvecs: int
+    max_rel_res: float
+    t_spectrum: float
+    t_basis: float
+    t_assemble: float
+    t_analyze: float
+    t_factorize: float
+    t_pre: float
+    t_solve: float
+
+
+TWO_LEVEL_CSV_FIELDNAMES = [f.name for f in fields(TwoLevelBenchmarkRow)]
+
+
+@dataclass
 class DirectBenchmarkRow:
     """Flat CSV row recording one direct-solver energy solve and its timings."""
 
@@ -245,6 +286,19 @@ def append_result_csv(csv_path: Path, row: BenchmarkRow) -> None:
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(asdict(row))
+
+
+def append_two_level_result_csv(csv_path: Path, row: TwoLevelBenchmarkRow) -> None:
+    """Appends a ``TwoLevelBenchmarkRow`` to ``csv_path`` (rank 0 only)."""
+    if comm.rank != 0:
+        return
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=TWO_LEVEL_CSV_FIELDNAMES)
         if write_header:
             writer.writeheader()
         writer.writerow(asdict(row))

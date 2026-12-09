@@ -267,3 +267,71 @@ def test_distributed_two_level_gmres_beats_single_level(precond_side: str):
         assert info_1lvl == 0 and info_2lvl == 0
         xp.testing.assert_allclose(x_2lvl, x_exact[start:end, :], atol=1e-5)
         assert len(hist_2lvl[0]) < len(hist_1lvl[0])
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("mode", ["vcycle", "additive"])
+def test_distributed_two_level_analyze_factorize_reuse(mode: str):
+    """Distributed two-level pipeline splits analyze/factorize and reuses analysis across energies."""
+    _configure_block_comm(comm.size)
+    n = 33
+    h, s, a1, op = _chain_system(n=n, partitions=(4, 1, 1), overlap_hops=2, energy=0.5)
+    a2 = (a1 + 0.75 * s).tocsr()
+    offsets = _row_offsets(n, comm.block.size)
+    start, end = int(offsets[comm.block.rank]), int(offsets[comm.block.rank + 1])
+
+    selector = NearestModesSelector(target_energy=0.5, n_modes=3)
+
+    ref_s = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref_b = build_basis(
+        op, HamiltonianOverlapProblem(h, s), DenseHermitianEigenSolver(), selector
+    )
+    ref_c = CoarsePreconditioner(ref_b, SuperLU, restriction="galerkin")
+    ref_p = two_level_preconditioner(ref_s, ref_c, mode=mode)
+
+    redist = DomainRedistributor(op, comm=comm.block, row_offsets=offsets)
+    dist_s = SchwarzPreconditioner(
+        op, SuperLU, cap_strength=0.5, mode="ras", redistributor=redist
+    )
+    dist_b = build_basis(
+        op,
+        HamiltonianOverlapProblem(
+            _distribute_matrix(h, "dcsx", offsets),
+            _distribute_matrix(s, "dcsx", offsets),
+            redistributor=redist,
+        ),
+        DenseHermitianEigenSolver(),
+        selector,
+        redistributor=redist,
+    )
+    dist_c = CoarsePreconditioner(dist_b, SuperLU, restriction="galerkin")
+
+    a1_dcsx = _distribute_matrix(a1, "dcsx", offsets)
+    a2_dcsx = _distribute_matrix(a2, "dcsx", offsets)
+
+    rng = np.random.default_rng(202)
+    x = xp.asarray(rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)))
+
+    with two_level_preconditioner(dist_s, dist_c, mode=mode) as dist_p:
+        assert not dist_p.is_analyzed
+        assert not dist_p.is_factorized
+
+        dist_p.analyze(a1_dcsx)
+        assert dist_p.is_analyzed
+        assert not dist_p.is_factorized
+
+        dist_p.factorize(a1_dcsx)
+        assert dist_p.is_factorized
+        ref_p.preprocess(a1)
+        xp.testing.assert_allclose(
+            dist_p @ x[start:end, :], (ref_p @ x)[start:end, :], atol=1e-11
+        )
+
+        # Reuse symbolic analysis for second energy.
+        dist_p.factorize(a2_dcsx)
+        ref_p.preprocess(a2)
+        xp.testing.assert_allclose(
+            dist_p @ x[start:end, :], (ref_p @ x)[start:end, :], atol=1e-11
+        )
+
+    ref_p.close()

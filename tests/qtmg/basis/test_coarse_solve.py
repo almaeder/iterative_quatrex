@@ -310,3 +310,165 @@ def test_chunked_projection_matches_dense_reference(restriction: str):
     xp.testing.assert_allclose(coarse.coarse_matrix.toarray(), ac_ref, atol=1e-10)
     assert coarse.restriction is not None
     xp.testing.assert_allclose(coarse.restriction.toarray(), r_ref, atol=1e-10)
+
+
+class _CountingSuperLU(SuperLU):
+    """SuperLU subclass counting analyze and factorize invocations."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.analyze_calls = 0
+        self.factorize_calls = 0
+
+    def _analyze(self, a):
+        self.analyze_calls += 1
+        super()._analyze(a)
+
+    def _factorize(self, a):
+        self.factorize_calls += 1
+        super()._factorize(a)
+
+
+def test_coarse_analyze_factorize_reset_lifecycle():
+    """Explicit analyze -> factorize -> reset lifecycle and state guards."""
+    h, s, _, a, op = _open_chain(n=12, partitions=(3, 1, 1), overlap_hops=1)
+    basis = build_basis(
+        op,
+        HamiltonianOverlapProblem(h, s),
+        DenseHermitianEigenSolver(),
+        SmallestModesSelector(2),
+    )
+    b = xp.arange(1, 13, dtype=xp.complex128)
+
+    ref = CoarsePreconditioner(basis, SuperLU)
+    ref.preprocess(a)
+
+    with CoarsePreconditioner(basis, _CountingSuperLU) as c:
+        assert not c.is_analyzed
+        assert not c.is_factorized
+
+        with pytest.raises(RuntimeError, match="analyzed"):
+            c.factorize(a)
+
+        c.analyze(a)
+        assert c.is_analyzed
+        assert not c.is_factorized
+
+        with pytest.raises(RuntimeError, match="factorized"):
+            _ = c @ b
+
+        c.factorize(a)
+        assert c.is_analyzed
+        assert c.is_factorized
+        xp.testing.assert_allclose(c @ b, ref @ b, atol=1e-12)
+
+        c.reset()
+        assert not c.is_analyzed
+        assert not c.is_factorized
+        assert c.coarse_matrix is None
+        with pytest.raises(RuntimeError, match="analyzed"):
+            c.factorize(a)
+
+        c.analyze(a)
+        c.factorize(a)
+        xp.testing.assert_allclose(c @ b, ref @ b, atol=1e-12)
+
+    ref.close()
+
+
+def test_coarse_analyze_once_factorize_multiple_energies():
+    """CoarsePreconditioner reuses symbolic analysis across factorize() calls."""
+    h, s, _, a1, op = _open_chain(
+        n=12, partitions=(3, 1, 1), overlap_hops=1, energy=0.5
+    )
+    a2 = (a1 + 1.25 * s).tocsr()
+    basis = build_basis(
+        op,
+        HamiltonianOverlapProblem(h, s),
+        DenseHermitianEigenSolver(),
+        SmallestModesSelector(2),
+    )
+    b = xp.arange(1, 13, dtype=xp.complex128)
+
+    ref1 = CoarsePreconditioner(basis, SuperLU)
+    ref1.preprocess(a1)
+    ref2 = CoarsePreconditioner(basis, SuperLU)
+    ref2.preprocess(a2)
+
+    with CoarsePreconditioner(basis, _CountingSuperLU) as c:
+        c.analyze(a1)
+        assert c._coarse_solver_matrix is not None
+        indptr_ref = c._coarse_solver_matrix.indptr
+        indices_ref = c._coarse_solver_matrix.indices
+
+        c.factorize(a1)
+        xp.testing.assert_allclose(c @ b, ref1 @ b, atol=1e-12)
+
+        c.factorize(a2)
+        xp.testing.assert_allclose(c @ b, ref2 @ b, atol=1e-12)
+
+        assert c._solver.analyze_calls == 1
+        assert c._solver.factorize_calls == 2
+        assert c._coarse_solver_matrix.indptr is indptr_ref
+        assert c._coarse_solver_matrix.indices is indices_ref
+
+    ref1.close()
+    ref2.close()
+
+
+def test_coarse_factorize_changed_sparsity_raises():
+    """Calling factorize() when coarse matrix sparsity changes raises ValueError."""
+    n = 6
+    p = sparse.eye(n, format="csc", dtype=xp.complex128)
+    a1 = sparse.diags([xp.full(n, 2.0, dtype=xp.complex128)], offsets=[0], format="csr")
+    a2 = (
+        a1
+        + sparse.csr_matrix(
+            (
+                xp.asarray([0.5 + 0.0j], dtype=xp.complex128),
+                (xp.asarray([0]), xp.asarray([n - 1])),
+            ),
+            shape=(n, n),
+        )
+    ).tocsr()
+
+    with CoarsePreconditioner(p, SuperLU) as c:
+        c.analyze(a1)
+        with pytest.raises(ValueError, match="sparsity pattern changed"):
+            c.factorize(a2)
+
+
+def test_coarse_cudss_analyze_once_factorize_multiple():
+    """cuDSS coarse solver reuses symbolic analysis across factorize() calls."""
+    from qttools.wave_function_solver.cudss import cuDSS, cudss_available
+
+    if xp.__name__ != "cupy" or not cudss_available:
+        pytest.skip("cuDSS requires the CuPy backend and nvmath cuDSS bindings.")
+
+    h, s, _, a1, op = _open_chain(
+        n=12, partitions=(3, 1, 1), overlap_hops=1, energy=0.5
+    )
+    a2 = (a1 + 1.5 * s).tocsr()
+    basis = build_basis(
+        op,
+        HamiltonianOverlapProblem(h, s),
+        DenseHermitianEigenSolver(),
+        SmallestModesSelector(2),
+    )
+    b = xp.arange(1, 13, dtype=xp.complex128)
+
+    ref1 = CoarsePreconditioner(basis, SuperLU)
+    ref1.preprocess(a1)
+    ref2 = CoarsePreconditioner(basis, SuperLU)
+    ref2.preprocess(a2)
+
+    with CoarsePreconditioner(basis, cuDSS) as c:
+        c.analyze(a1)
+        c.factorize(a1)
+        xp.testing.assert_allclose(c @ b, ref1 @ b, atol=1e-11)
+
+        c.factorize(a2)
+        xp.testing.assert_allclose(c @ b, ref2 @ b, atol=1e-11)
+
+    ref1.close()
+    ref2.close()

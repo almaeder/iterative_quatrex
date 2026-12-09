@@ -39,6 +39,7 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         t_factorize = t_pre
         reanalyzed = True
 
+    is_two_level = "two_level_mode" in raw and bool(raw["two_level_mode"].strip())
     return {
         "device": raw["device"],
         "backend": raw["backend"],
@@ -50,11 +51,16 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "sample": sample,
         "reanalyzed": reanalyzed,
         "has_split_pre": has_split_pre,
+        "is_two_level": is_two_level,
         "domain_size": float(raw["domain_size"]),
         "overlap": float(raw["overlap"]),
         "partitions": raw["partitions"],
         "n_domains": int(raw["n_domains"]),
         "cap_strength": float(raw["cap_strength"]),
+        "n_modes": int(raw["n_modes"]) if raw.get("n_modes", "").strip() else None,
+        "n_coarse": int(raw["n_coarse"]) if raw.get("n_coarse", "").strip() else None,
+        "restriction": raw.get("restriction", "").strip() or None,
+        "two_level_mode": raw.get("two_level_mode", "").strip() or None,
         "chunk_size": raw["chunk_size"],
         "rhs_cols": int(raw["rhs_cols"]),
         "converged": raw["converged"].strip().lower() == "true",
@@ -62,6 +68,10 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "max_iters": int(raw["max_iters"]),
         "total_matvecs": int(raw["total_matvecs"]),
         "max_rel_res": float(raw["max_rel_res"]),
+        "t_spectrum": (
+            float(raw["t_spectrum"]) if raw.get("t_spectrum", "").strip() else 0.0
+        ),
+        "t_basis": float(raw["t_basis"]) if raw.get("t_basis", "").strip() else 0.0,
         "t_assemble": float(raw["t_assemble"]),
         "t_analyze": t_analyze,
         "t_factorize": t_factorize,
@@ -663,6 +673,10 @@ def generate_plots(
             r["partitions"],
             r["cap_strength"],
             r["chunk_size"],
+            r["is_two_level"],
+            r["n_modes"],
+            r["restriction"],
+            r["two_level_mode"],
         )
         sweep_groups[sweep_key].append(r)
 
@@ -675,14 +689,24 @@ def generate_plots(
             r["overlap"],
             r["partitions"],
             r["chunk_size"],
+            r["is_two_level"],
+            r["n_modes"],
+            r["restriction"],
+            r["two_level_mode"],
         )
         timing_groups[timing_key][r["cap_strength"]].append(r)
 
         if r["has_split_pre"]:
             obc_tag = "lowrank" if r["low_rank_obc"] else "fullobc"
+            tl_suffix = (
+                f" 2lvl({r['two_level_mode']}/{r['restriction']}, m={r['n_modes']})"
+                if r["is_two_level"]
+                else ""
+            )
             cfg_label = (
                 f"{r['backend']} r{r['n_ranks']} {obc_tag} "
                 f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']}"
+                f"{tl_suffix}"
             )
             schwarz_by_device[r["device"]][cfg_label].append(r)
 
@@ -697,19 +721,36 @@ def generate_plots(
             partitions,
             cap_strength,
             chunk_size,
+            is_two_level,
+            n_modes,
+            restriction,
+            two_level_mode,
         ) = key
         obc_tag = "lowrank" if low_rank_obc else "fullobc"
-        out_path = _device_dir(device) / (
-            f"schwarz_iters_{backend}_r{n_ranks}_{obc_tag}"
-            f"_dom{domain_size}_ov{overlap}_cap{cap_strength}_chunk{chunk_size}.png"
-        )
-        plot_iteration_sweep(
-            group_rows,
-            title=(
+        if is_two_level:
+            out_path = _device_dir(device) / (
+                f"two_level_iters_{backend}_r{n_ranks}_{obc_tag}"
+                f"_dom{domain_size}_ov{overlap}_cap{cap_strength}"
+                f"_m{n_modes}_{restriction}_{two_level_mode}_chunk{chunk_size}.png"
+            )
+            title = (
+                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
+                f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
+                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}"
+            )
+        else:
+            out_path = _device_dir(device) / (
+                f"schwarz_iters_{backend}_r{n_ranks}_{obc_tag}"
+                f"_dom{domain_size}_ov{overlap}_cap{cap_strength}_chunk{chunk_size}.png"
+            )
+            title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
                 f"chunk={chunk_size}"
-            ),
+            )
+        plot_iteration_sweep(
+            group_rows,
+            title=title,
             output_path=out_path,
         )
         written.append(out_path)
@@ -724,18 +765,35 @@ def generate_plots(
             overlap,
             partitions,
             chunk_size,
+            is_two_level,
+            n_modes,
+            restriction,
+            two_level_mode,
         ) = key
         obc_tag = "lowrank" if low_rank_obc else "fullobc"
-        out_path = _device_dir(device) / (
-            f"schwarz_timing_{backend}_r{n_ranks}_{obc_tag}"
-            f"_dom{domain_size}_ov{overlap}_chunk{chunk_size}.png"
-        )
-        plot_timing_comparison(
-            rows_by_cap,
-            title=(
+        if is_two_level:
+            out_path = _device_dir(device) / (
+                f"two_level_timing_{backend}_r{n_ranks}_{obc_tag}"
+                f"_dom{domain_size}_ov{overlap}"
+                f"_m{n_modes}_{restriction}_{two_level_mode}_chunk{chunk_size}.png"
+            )
+            title = (
+                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
+                f"splits={partitions}, ov={overlap} Å, "
+                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}"
+            )
+        else:
+            out_path = _device_dir(device) / (
+                f"schwarz_timing_{backend}_r{n_ranks}_{obc_tag}"
+                f"_dom{domain_size}_ov{overlap}_chunk{chunk_size}.png"
+            )
+            title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, chunk={chunk_size}"
-            ),
+            )
+        plot_timing_comparison(
+            rows_by_cap,
+            title=title,
             output_path=out_path,
         )
         written.append(out_path)

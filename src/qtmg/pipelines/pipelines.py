@@ -102,21 +102,78 @@ def _validate_matrix(
         raise ValueError(f"Expected matrix of shape {expected_shape}, got {a.shape}.")
 
 
+def _unique_operators(
+    operators: Sequence[LinearOperator],
+) -> tuple[LinearOperator, ...]:
+    """Returns unique operator instances preserving first-seen order."""
+    seen: set[int] = set()
+    unique: list[LinearOperator] = []
+    for op in operators:
+        op_id = id(op)
+        if op_id not in seen:
+            seen.add(op_id)
+            unique.append(op)
+    return tuple(unique)
+
+
+def _components_flag(
+    operators: Sequence[LinearOperator],
+    attr_name: str,
+) -> bool | None:
+    """Checks a boolean lifecycle property across stateful component operators."""
+    values = [
+        bool(getattr(op, attr_name))
+        for op in _unique_operators(operators)
+        if hasattr(op, attr_name)
+    ]
+    if not values:
+        return None
+    return all(values)
+
+
 def _call_unique(
     operators: Sequence[LinearOperator],
     method_name: str,
     *args,
 ) -> None:
     """Calls ``method_name(*args)`` once per unique operator instance that supports it."""
-    seen: set[int] = set()
-    for op in operators:
-        op_id = id(op)
-        if op_id in seen:
-            continue
-        seen.add(op_id)
+    for op in _unique_operators(operators):
         fn = getattr(op, method_name, None)
         if callable(fn):
             fn(*args)
+
+
+def _call_factorize(
+    operators: Sequence[LinearOperator],
+    a: sparse.spmatrix | LinearOperator | DCSX,
+) -> None:
+    """Factorizes each unique operator, falling back to preprocess for legacy ops."""
+    for op in _unique_operators(operators):
+        factorize_fn = getattr(op, "factorize", None)
+        if callable(factorize_fn):
+            factorize_fn(a)
+        elif not callable(getattr(op, "analyze", None)):
+            preprocess_fn = getattr(op, "preprocess", None)
+            if callable(preprocess_fn):
+                preprocess_fn(a)
+
+
+def _call_preprocess(
+    operators: Sequence[LinearOperator],
+    a: sparse.spmatrix | LinearOperator | DCSX,
+) -> None:
+    """Preprocesses each unique operator (or runs analyze + factorize if split-only)."""
+    for op in _unique_operators(operators):
+        preprocess_fn = getattr(op, "preprocess", None)
+        if callable(preprocess_fn):
+            preprocess_fn(a)
+        else:
+            analyze_fn = getattr(op, "analyze", None)
+            if callable(analyze_fn):
+                analyze_fn(a)
+            factorize_fn = getattr(op, "factorize", None)
+            if callable(factorize_fn):
+                factorize_fn(a)
 
 
 class AdditivePreconditioner(LinearOperator):
@@ -171,27 +228,61 @@ class AdditivePreconditioner(LinearOperator):
             _, self._n_global, _, _ = _build_row_gather_info(shape[0], self.comm)
         else:
             self._n_global = int(shape[0])
+        self._is_analyzed: bool = False
+        self._is_factorized: bool = False
+
+    @property
+    def is_analyzed(self) -> bool:
+        """Whether symbolic analysis has been completed for all components."""
+        comp = _components_flag(self.operators, "is_analyzed")
+        if comp is not None:
+            return comp
+        return self._is_analyzed
+
+    @property
+    def is_factorized(self) -> bool:
+        """Whether numerical factorization has been completed for all components."""
+        comp = _components_flag(self.operators, "is_factorized")
+        if comp is not None:
+            return self._is_factorized and comp
+        return self._is_factorized
 
     @profiler.profile(label="AdditivePreconditioner: analyze", level="default")
     def analyze(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
         """Analyzes every unique component operator that defines ``analyze``."""
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
         _call_unique(self.operators, "analyze", a)
+        self._is_analyzed = True
+        self._is_factorized = False
 
     @profiler.profile(label="AdditivePreconditioner: factorize", level="default")
     def factorize(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
-        """Factorizes every unique component operator that defines ``factorize``."""
+        """Factorizes every unique component operator after :meth:`analyze`."""
+        if not self.is_analyzed:
+            raise RuntimeError(
+                "AdditivePreconditioner must be analyzed before factorizing. "
+                "Call analyze(a) first."
+            )
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
-        _call_unique(self.operators, "factorize", a)
+        _call_factorize(self.operators, a)
+        self._is_analyzed = True
+        self._is_factorized = True
 
     @profiler.profile(label="AdditivePreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
         """Preprocesses every unique component operator that defines ``preprocess``."""
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
-        _call_unique(self.operators, "preprocess", a)
+        _call_preprocess(self.operators, a)
+        self._is_analyzed = True
+        self._is_factorized = True
 
     @profiler.profile(label="AdditivePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
+        if not self.is_factorized:
+            raise RuntimeError(
+                "AdditivePreconditioner must be factorized (or preprocessed) "
+                "before applying."
+            )
         x = xp.asarray(x, dtype=self.dtype)
         y = xp.zeros(x.shape, dtype=self.dtype)
         for weight, op in zip(self.weights, self.operators):
@@ -201,11 +292,15 @@ class AdditivePreconditioner(LinearOperator):
         return y
 
     def reset(self) -> None:
-        """Resets every unique component operator that defines ``reset``."""
+        """Resets symbolic analysis and factorization state on unique components."""
+        self._is_analyzed = False
+        self._is_factorized = False
         _call_unique(self.operators, "reset")
 
     def close(self) -> None:
         """Closes every unique component operator that defines ``close``."""
+        self._is_analyzed = False
+        self._is_factorized = False
         _call_unique(self.operators, "close")
 
     def __enter__(self) -> Self:
@@ -284,27 +379,56 @@ class MultiplicativePreconditioner(LinearOperator):
             self._uniform_rows = True
             self._gather_mask = None
         self._a: sparse.spmatrix | LinearOperator | DCSX | None = None
+        self._is_analyzed: bool = False
+        self._is_factorized: bool = False
+
+    @property
+    def is_analyzed(self) -> bool:
+        """Whether symbolic analysis has been completed for all stages."""
+        comp = _components_flag(self.operators, "is_analyzed")
+        if comp is not None:
+            return comp
+        return self._is_analyzed
+
+    @property
+    def is_factorized(self) -> bool:
+        """Whether numerical factorization has been completed for all stages."""
+        comp = _components_flag(self.operators, "is_factorized")
+        if comp is not None:
+            return self._is_factorized and comp
+        return self._is_factorized
 
     @profiler.profile(label="MultiplicativePreconditioner: analyze", level="default")
     def analyze(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
-        """Stores ``a`` and analyzes every unique stage operator that supports it."""
+        """Analyzes every unique stage operator that supports ``analyze``."""
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
-        self._a = a
         _call_unique(self.operators, "analyze", a)
+        self._a = None
+        self._is_analyzed = True
+        self._is_factorized = False
 
     @profiler.profile(label="MultiplicativePreconditioner: factorize", level="default")
     def factorize(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
-        """Stores ``a`` and factorizes every unique stage operator that supports it."""
+        """Stores ``a`` and factorizes every unique stage operator after :meth:`analyze`."""
+        if not self.is_analyzed:
+            raise RuntimeError(
+                "MultiplicativePreconditioner must be analyzed before factorizing. "
+                "Call analyze(a) first."
+            )
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
         self._a = a
-        _call_unique(self.operators, "factorize", a)
+        _call_factorize(self.operators, a)
+        self._is_analyzed = True
+        self._is_factorized = True
 
     @profiler.profile(label="MultiplicativePreconditioner: preprocess", level="default")
     def preprocess(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
         """Stores the system matrix ``a`` and preprocesses unique stage operators."""
         _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
         self._a = a
-        _call_unique(self.operators, "preprocess", a)
+        _call_preprocess(self.operators, a)
+        self._is_analyzed = True
+        self._is_factorized = True
 
     def _apply_a(self, z: NDArray) -> NDArray:
         assert self._a is not None
@@ -318,9 +442,10 @@ class MultiplicativePreconditioner(LinearOperator):
 
     @profiler.profile(label="MultiplicativePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
-        if self._a is None:
+        if not self.is_factorized or self._a is None:
             raise RuntimeError(
-                "MultiplicativePreconditioner must be preprocessed before applying."
+                "MultiplicativePreconditioner must be factorized (or preprocessed) "
+                "before applying."
             )
 
         r = xp.asarray(x, dtype=self.dtype)
@@ -330,13 +455,17 @@ class MultiplicativePreconditioner(LinearOperator):
         return z
 
     def reset(self) -> None:
-        """Clears cached matrix and resets unique stage operators."""
+        """Clears cached matrix and resets symbolic analysis and factorization state."""
         self._a = None
+        self._is_analyzed = False
+        self._is_factorized = False
         _call_unique(self.operators, "reset")
 
     def close(self) -> None:
         """Clears cached matrix and closes unique stage operators."""
         self._a = None
+        self._is_analyzed = False
+        self._is_factorized = False
         _call_unique(self.operators, "close")
 
     def __enter__(self) -> Self:

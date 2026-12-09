@@ -189,3 +189,167 @@ def test_invalid_pipeline_arguments():
     precond = MultiplicativePreconditioner([op4])
     with pytest.raises(ValueError, match="shape"):
         precond.preprocess(sparse.eye(5, format="csr"))
+
+
+class _CountingSplitOp(LinearOperator):
+    """LinearOperator implementing the split analyze/factorize/reset contract."""
+
+    def __init__(self, mat):
+        self._mat = xp.asarray(mat)
+        super().__init__(dtype=self._mat.dtype, shape=self._mat.shape)
+        self.analyze_calls = 0
+        self.factorize_calls = 0
+        self.reset_calls = 0
+        self._is_analyzed = False
+        self._is_factorized = False
+
+    @property
+    def is_analyzed(self) -> bool:
+        return self._is_analyzed
+
+    @property
+    def is_factorized(self) -> bool:
+        return self._is_factorized
+
+    def analyze(self, a):
+        del a
+        self.analyze_calls += 1
+        self._is_analyzed = True
+        self._is_factorized = False
+
+    def factorize(self, a):
+        del a
+        if not self._is_analyzed:
+            raise RuntimeError("must be analyzed first")
+        self.factorize_calls += 1
+        self._is_factorized = True
+
+    def reset(self):
+        self.reset_calls += 1
+        self._is_analyzed = False
+        self._is_factorized = False
+
+    def _matvec(self, x):
+        return self._mat @ x
+
+    def _matmat(self, x):
+        return self._mat @ x
+
+
+@pytest.mark.parametrize(
+    "mode", ["vcycle", "multiplicative", "coarse_first", "additive"]
+)
+def test_pipeline_analyze_factorize_reset_lifecycle(mode: str):
+    """Pipelines follow SchwarzPreconditioner's analyze -> factorize -> reset lifecycle."""
+    rng = np.random.default_rng(11)
+    n = 6
+    a = sparse.csr_matrix(
+        xp.asarray(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+        + 4.0 * xp.eye(n, dtype=xp.complex128)
+    )
+    op_s = _CountingSplitOp(xp.eye(n, dtype=xp.complex128) * 0.25)
+    op_c = _CountingSplitOp(xp.eye(n, dtype=xp.complex128) * 0.5)
+    precond = two_level_preconditioner(op_s, op_c, mode=mode)
+    b = xp.ones(n, dtype=xp.complex128)
+
+    assert not precond.is_analyzed
+    assert not precond.is_factorized
+
+    with pytest.raises(RuntimeError, match="analyzed"):
+        precond.factorize(a)
+
+    precond.analyze(a)
+    assert precond.is_analyzed
+    assert not precond.is_factorized
+    # Even for vcycle ([op_s, op_c, op_s]), op_s is analyzed only once.
+    assert op_s.analyze_calls == 1
+    assert op_c.analyze_calls == 1
+
+    with pytest.raises(RuntimeError, match="factorized"):
+        _ = precond @ b
+
+    precond.factorize(a)
+    assert precond.is_analyzed
+    assert precond.is_factorized
+    assert op_s.factorize_calls == 1
+    assert op_c.factorize_calls == 1
+    _ = precond @ b
+
+    # Second factorize reuses analysis without re-calling analyze.
+    precond.factorize(a)
+    assert op_s.analyze_calls == 1
+    assert op_c.analyze_calls == 1
+    assert op_s.factorize_calls == 2
+    assert op_c.factorize_calls == 2
+
+    precond.reset()
+    assert not precond.is_analyzed
+    assert not precond.is_factorized
+    assert op_s.reset_calls == 1
+    assert op_c.reset_calls == 1
+    with pytest.raises(RuntimeError, match="analyzed"):
+        precond.factorize(a)
+
+
+def test_pipeline_reuses_preanalyzed_schwarz_with_fresh_coarse():
+    """A new two-level pipeline wrapping an already-analyzed Schwarz and fresh Coarse works."""
+    n = 24
+    energy1, energy2 = 0.5, 0.8
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (4, 1, 1))
+
+    h_diag = xp.full(n, 2.0, dtype=xp.float64)
+    h_off = xp.full(n - 1, -1.0, dtype=xp.float64)
+    h = sparse.diags([h_off, h_diag, h_off], offsets=[-1, 0, 1], format="csr")
+    s = sparse.eye(n, format="csr", dtype=xp.float64)
+    sig = sparse.diags(
+        [xp.asarray([-0.5j] + [0.0] * (n - 2) + [-0.5j], dtype=xp.complex128)],
+        offsets=[0],
+        format="csr",
+    )
+    a1 = (energy1 * s - h - sig).tocsr()
+    a2 = (energy2 * s - h - sig).tocsr()
+    op = add_overlap(partition, coords, lattice, overlap_hops=2, graph=h)
+
+    basis1 = build_basis(
+        op,
+        HamiltonianOverlapProblem(h, s),
+        DenseHermitianEigenSolver(),
+        NearestModesSelector(target_energy=energy1, n_modes=3),
+    )
+    basis2 = build_basis(
+        op,
+        HamiltonianOverlapProblem(h, s),
+        DenseHermitianEigenSolver(),
+        NearestModesSelector(target_energy=energy2, n_modes=3),
+    )
+    b = xp.ones(n, dtype=xp.complex128)
+
+    with SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras") as schwarz:
+        with CoarsePreconditioner(basis1, SuperLU) as coarse1:
+            p1 = two_level_preconditioner(schwarz, coarse1, mode="vcycle")
+            p1.analyze(a1)
+            p1.factorize(a1)
+            y1 = p1 @ b
+            assert y1.shape == b.shape
+
+        # Second energy: schwarz is already analyzed; coarse2 is fresh.
+        assert schwarz.is_analyzed
+        with CoarsePreconditioner(basis2, SuperLU) as coarse2:
+            p2 = two_level_preconditioner(schwarz, coarse2, mode="vcycle")
+            assert not p2.is_analyzed
+            coarse2.analyze(a2)
+            assert p2.is_analyzed
+            p2.factorize(a2)
+            y2 = p2 @ b
+
+            ref = two_level_preconditioner(
+                SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras"),
+                CoarsePreconditioner(basis2, SuperLU),
+                mode="vcycle",
+            )
+            ref.preprocess(a2)
+            xp.testing.assert_allclose(y2, ref @ b, atol=1e-12)
+            ref.close()

@@ -30,6 +30,16 @@ _PROJECTION_CHUNK_SIZE = 64
 profiler = Profiler()
 
 
+def _same_sparsity_pattern(a: sparse.spmatrix, b: sparse.spmatrix) -> bool:
+    """Checks whether two sorted CSR/CSC matrices share the same sparsity pattern."""
+    return (
+        a.shape == b.shape
+        and a.nnz == b.nnz
+        and bool(xp.array_equal(a.indptr, b.indptr))
+        and bool(xp.array_equal(a.indices, b.indices))
+    )
+
+
 class CoarsePreconditioner(LinearOperator):
     """Coarse-space correction operator :math:`M_c^{-1} = P A_c^{-1} R`.
 
@@ -161,7 +171,19 @@ class CoarsePreconditioner(LinearOperator):
             raise TypeError("restriction must be a mode string or a sparse matrix.")
 
         self._coarse_matrix: sparse.csc_matrix | None = None
-        self._is_preprocessed = False
+        self._coarse_solver_matrix: sparse.spmatrix | None = None
+        self._is_analyzed: bool = False
+        self._is_factorized: bool = False
+
+    @property
+    def is_analyzed(self) -> bool:
+        """Whether symbolic analysis has been completed for the coarse solver."""
+        return self._is_analyzed
+
+    @property
+    def is_factorized(self) -> bool:
+        """Whether numerical factorization has been completed for the coarse solver."""
+        return self._is_factorized
 
     @property
     def n_coarse(self) -> int:
@@ -175,35 +197,22 @@ class CoarsePreconditioner(LinearOperator):
 
     @property
     def restriction(self) -> sparse.csr_matrix | None:
-        """Global sparse restriction matrix :math:`R` (available after preprocess for LSPG)."""
+        """Global sparse restriction matrix :math:`R` (available after analyze/preprocess for LSPG)."""
         return self._restriction
 
     @property
     def coarse_matrix(self) -> sparse.csc_matrix | None:
-        """Projected coarse operator :math:`A_c = R A P`, or ``None`` before preprocess."""
+        """Projected coarse operator :math:`A_c = R A P`, or ``None`` before analyze/preprocess."""
         return self._coarse_matrix
 
-    @profiler.profile(label="CoarsePreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
-        """Projects :math:`A_c = R A P` and factorizes the coarse system.
-
-        Can be called repeatedly for different fine matrices (e.g., at
-        different energies) while reusing the same coarse basis.
-
-        Parameters
-        ----------
-        a : sparse.spmatrix or DCSX
-            Fine-grid system matrix of shape ``(n_orbitals, n_orbitals)``
-            in serial mode, or local row-block slice of shape
-            ``(n_local_rows, n_orbitals)`` in distributed mode.
-
-        """
+    def _project_coarse_matrix(
+        self, a: sparse.spmatrix | DCSX
+    ) -> tuple[sparse.csc_matrix, sparse.spmatrix | None]:
+        """Projects ``A_c = R A P`` and formats it for the coarse direct solver."""
         a_csr = _to_local_csr(a, (self.shape[0], self._n_global), dtype=self._dtype)
 
         if self._n_coarse == 0:
-            self._coarse_matrix = sparse.csc_matrix((0, 0), dtype=self._dtype)
-            self._is_preprocessed = True
-            return
+            return sparse.csc_matrix((0, 0), dtype=self._dtype), None
 
         with profiler.profile_range(
             label="CoarsePreconditioner: project", level="default"
@@ -243,26 +252,124 @@ class CoarsePreconditioner(LinearOperator):
                     a_c_dense = _all_reduce_sum(a_c_dense, self.comm)
                 a_c = sparse.csc_matrix(a_c_dense)
 
-        # Analyze and factorize the projected coarse matrix (replicated on all ranks).
         fmt = self._solver.preferred_format
         a_c_solver = a_c.asformat(fmt)
+        a_c_solver.sort_indices()
         if fmt == "csr":
             a_c_solver.indptr = a_c_solver.indptr.astype(xp.int32, copy=False)
             a_c_solver.indices = a_c_solver.indices.astype(xp.int32, copy=False)
 
-        with profiler.profile_range(
-            label="CoarsePreconditioner: factorize", level="default"
-        ):
+        return a_c, a_c_solver
+
+    @profiler.profile(label="CoarsePreconditioner: analyze", level="default")
+    def analyze(self, a: sparse.spmatrix | DCSX) -> None:
+        """Projects :math:`A_c = R A P` and runs symbolic analysis on the coarse solver.
+
+        Caches the coarse sparsity template (keeping ``indptr`` and
+        ``indices`` buffers pinned for solvers such as cuDSS),
+        invalidates any previous numerical factorization, and sets
+        :attr:`is_analyzed` to ``True``.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            Fine-grid system matrix of shape ``(n_orbitals, n_orbitals)``
+            in serial mode, or local row-block slice of shape
+            ``(n_local_rows, n_orbitals)`` in distributed mode.
+
+        """
+        a_c, a_c_solver = self._project_coarse_matrix(a)
+        if a_c_solver is not None:
             self._solver.analyze(a_c_solver)
-            self._solver.factorize(a_c_solver)
+
         self._coarse_matrix = a_c
-        self._is_preprocessed = True
+        self._coarse_solver_matrix = a_c_solver
+        self._is_analyzed = True
+        self._is_factorized = False
+
+    @profiler.profile(label="CoarsePreconditioner: factorize", level="default")
+    def factorize(self, a: sparse.spmatrix | DCSX) -> None:
+        """Projects :math:`A_c = R A P`, updates values, and runs numerical factorization.
+
+        Requires :meth:`analyze` to have been called first on a fine
+        matrix producing the same coarse sparsity pattern. Updates
+        ``data`` on the cached coarse matrix template in place so
+        ``indptr`` and ``indices`` buffer addresses remain unchanged for
+        symbolic analysis reuse.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            Fine-grid system matrix of shape ``(n_orbitals, n_orbitals)``
+            in serial mode, or local row-block slice of shape
+            ``(n_local_rows, n_orbitals)`` in distributed mode.
+
+        """
+        if not self._is_analyzed:
+            raise RuntimeError(
+                "CoarsePreconditioner must be analyzed before factorizing. "
+                "Call analyze(a) first."
+            )
+
+        a_c, a_c_solver = self._project_coarse_matrix(a)
+        if a_c_solver is not None:
+            cached = self._coarse_solver_matrix
+            if cached is None or not _same_sparsity_pattern(cached, a_c_solver):
+                raise ValueError(
+                    "Coarse matrix sparsity pattern changed since analyze(). "
+                    "Call analyze(a) again before factorizing."
+                )
+            cached.data = a_c_solver.data
+            self._solver.factorize(cached)
+
+        self._coarse_matrix = a_c
+        self._is_factorized = True
+
+    @profiler.profile(label="CoarsePreconditioner: preprocess", level="default")
+    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
+        """Projects :math:`A_c = R A P`, analyzes if needed, and factorizes.
+
+        Convenience method combining :meth:`analyze` and :meth:`factorize`
+        in a single projection pass. If the preconditioner has already been
+        analyzed and the coarse sparsity pattern is unchanged, symbolic
+        analysis is reused automatically.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            Fine-grid system matrix of shape ``(n_orbitals, n_orbitals)``
+            in serial mode, or local row-block slice of shape
+            ``(n_local_rows, n_orbitals)`` in distributed mode.
+
+        """
+        a_c, a_c_solver = self._project_coarse_matrix(a)
+        if a_c_solver is not None:
+            cached = self._coarse_solver_matrix
+            with profiler.profile_range(
+                label="CoarsePreconditioner: factorize", level="default"
+            ):
+                if (
+                    self._is_analyzed
+                    and cached is not None
+                    and _same_sparsity_pattern(cached, a_c_solver)
+                ):
+                    cached.data = a_c_solver.data
+                    self._solver.factorize(cached)
+                else:
+                    self._solver.analyze(a_c_solver)
+                    self._solver.factorize(a_c_solver)
+                    self._coarse_solver_matrix = a_c_solver
+
+        self._coarse_matrix = a_c
+        self._is_analyzed = True
+        self._is_factorized = True
 
     @profiler.profile(label="CoarsePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
-        if not self._is_preprocessed or self._coarse_matrix is None:
+        if not self._is_factorized or self._coarse_matrix is None:
             raise RuntimeError(
-                "CoarsePreconditioner must be preprocessed before applying."
+                "CoarsePreconditioner must be factorized (or preprocessed) "
+                "before applying."
             )
 
         x = xp.asarray(x, dtype=self._dtype)
@@ -283,11 +390,25 @@ class CoarsePreconditioner(LinearOperator):
         y = self._prolongation @ y_c
         return y[:, 0] if is_1d else y
 
+    def reset(self) -> None:
+        """Resets symbolic analysis and factorization state without closing solver."""
+        self._solver.reset()
+        self._coarse_matrix = None
+        self._coarse_solver_matrix = None
+        if self._restriction_mode == "least_squares":
+            self._restriction = None
+        self._is_analyzed = False
+        self._is_factorized = False
+
     def close(self) -> None:
         """Releases coarse solver resources and cached coarse matrix."""
         self._solver.close()
         self._coarse_matrix = None
-        self._is_preprocessed = False
+        self._coarse_solver_matrix = None
+        if self._restriction_mode == "least_squares":
+            self._restriction = None
+        self._is_analyzed = False
+        self._is_factorized = False
 
     def __enter__(self) -> Self:
         return self
