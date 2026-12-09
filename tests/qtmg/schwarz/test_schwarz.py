@@ -222,6 +222,165 @@ def test_close_and_context_manager():
         assert precond._submatrices is not None
 
     assert precond._submatrices is None
+    assert not precond.is_analyzed
+    assert not precond.is_factorized
     assert all(not solver.is_factorized for solver in precond._solvers)
     with pytest.raises(RuntimeError, match="preprocessed"):
         _ = precond @ b
+
+
+class _CountingSuperLU(SuperLU):
+    """SuperLU subclass counting analyze and factorize invocations."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.analyze_calls = 0
+        self.factorize_calls = 0
+
+    def _analyze(self, a):
+        self.analyze_calls += 1
+        super()._analyze(a)
+
+    def _factorize(self, a):
+        self.factorize_calls += 1
+        super()._factorize(a)
+
+
+def test_analyze_and_factorize_lifecycle():
+    """Explicit analyze -> factorize -> reset lifecycle and state guards."""
+    _, _, a, op = _chain_system(n=8, partitions=(2, 1, 1), overlap_hops=1)
+    b = xp.arange(1, 9, dtype=xp.complex128)
+
+    ref = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref.preprocess(a)
+
+    with SchwarzPreconditioner(op, _CountingSuperLU, cap_strength=0.5, mode="ras") as p:
+        assert not p.is_analyzed
+        assert not p.is_factorized
+
+        with pytest.raises(RuntimeError, match="analyzed"):
+            p.factorize(a)
+
+        p.analyze(a)
+        assert p.is_analyzed
+        assert not p.is_factorized
+
+        with pytest.raises(RuntimeError, match="factorized"):
+            _ = p @ b
+
+        p.factorize(a)
+        assert p.is_analyzed
+        assert p.is_factorized
+        xp.testing.assert_allclose(p @ b, ref @ b, atol=1e-12)
+
+        p.reset()
+        assert not p.is_analyzed
+        assert not p.is_factorized
+        assert p._submatrices is None
+        with pytest.raises(RuntimeError, match="analyzed"):
+            p.factorize(a)
+
+        p.analyze(a)
+        p.factorize(a)
+        xp.testing.assert_allclose(p @ b, ref @ b, atol=1e-12)
+
+    ref.close()
+
+
+def test_analyze_once_factorize_multiple_energies():
+    """Symbolic analysis is reused across multiple factorize calls on same sparsity."""
+    _, _, a1, op = _chain_system(n=8, partitions=(2, 1, 1), overlap_hops=1)
+    a2 = (a1 + sparse.eye(8, format="csr", dtype=xp.complex128) * 1.75).tocsr()
+    b = xp.arange(1, 9, dtype=xp.complex128)
+
+    ref1 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref1.preprocess(a1)
+    ref2 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref2.preprocess(a2)
+
+    with SchwarzPreconditioner(op, _CountingSuperLU, cap_strength=0.5, mode="ras") as p:
+        p.analyze(a1)
+        indptr_refs = [m.indptr for m in p._submatrices]
+        indices_refs = [m.indices for m in p._submatrices]
+
+        p.factorize(a1)
+        xp.testing.assert_allclose(p @ b, ref1 @ b, atol=1e-12)
+
+        p.factorize(a2)
+        xp.testing.assert_allclose(p @ b, ref2 @ b, atol=1e-12)
+
+        for k, solver in enumerate(p._solvers):
+            assert solver.analyze_calls == 1
+            assert solver.factorize_calls == 2
+            assert p._submatrices[k].indptr is indptr_refs[k]
+            assert p._submatrices[k].indices is indices_refs[k]
+
+    ref1.close()
+    ref2.close()
+
+
+def test_factorize_changed_sparsity_raises():
+    """Calling factorize() with a different sparsity pattern raises ValueError."""
+    _, _, a1, op = _chain_system(n=8, partitions=(2, 1, 1), overlap_hops=1)
+    # Add a new nonzero entry (0, 2) inside domain 0.
+    extra = sparse.csr_matrix(
+        (
+            xp.asarray([0.25 + 0.0j], dtype=xp.complex128),
+            (xp.asarray([0]), xp.asarray([2])),
+        ),
+        shape=(8, 8),
+    )
+    a_changed = (a1 + extra).tocsr()
+
+    with SchwarzPreconditioner(op, SuperLU, cap_strength=0.5) as p:
+        p.analyze(a1)
+        with pytest.raises(ValueError, match="sparsity pattern changed"):
+            p.factorize(a_changed)
+
+
+def test_preprocess_reuses_analysis_on_same_sparsity():
+    """Repeated preprocess() calls reuse symbolic analysis when sparsity matches."""
+    _, _, a1, op = _chain_system(n=8, partitions=(2, 1, 1), overlap_hops=1)
+    a2 = (a1 + sparse.eye(8, format="csr", dtype=xp.complex128) * 2.5).tocsr()
+    b = xp.arange(1, 9, dtype=xp.complex128)
+
+    ref2 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref2.preprocess(a2)
+
+    with SchwarzPreconditioner(op, _CountingSuperLU, cap_strength=0.5, mode="ras") as p:
+        p.preprocess(a1)
+        p.preprocess(a2)
+        xp.testing.assert_allclose(p @ b, ref2 @ b, atol=1e-12)
+        for solver in p._solvers:
+            assert solver.analyze_calls == 1
+            assert solver.factorize_calls == 2
+
+    ref2.close()
+
+
+def test_cudss_analyze_once_factorize_multiple():
+    """cuDSS subdomain solvers reuse symbolic analysis across factorize() calls."""
+    from qttools.wave_function_solver.cudss import cuDSS, cudss_available
+
+    if xp.__name__ != "cupy" or not cudss_available:
+        pytest.skip("cuDSS requires the CuPy backend and nvmath cuDSS bindings.")
+
+    _, _, a1, op = _chain_system(n=12, partitions=(2, 1, 1), overlap_hops=1)
+    a2 = (a1 + sparse.eye(12, format="csr", dtype=xp.complex128) * 1.5).tocsr()
+    b = xp.arange(1, 13, dtype=xp.complex128)
+
+    ref1 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref1.preprocess(a1)
+    ref2 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref2.preprocess(a2)
+
+    with SchwarzPreconditioner(op, cuDSS, cap_strength=0.5, mode="ras") as p:
+        p.analyze(a1)
+        p.factorize(a1)
+        xp.testing.assert_allclose(p @ b, ref1 @ b, atol=1e-11)
+
+        p.factorize(a2)
+        xp.testing.assert_allclose(p @ b, ref2 @ b, atol=1e-11)
+
+    ref1.close()
+    ref2.close()

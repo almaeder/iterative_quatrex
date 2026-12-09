@@ -446,6 +446,50 @@ def test_distributed_context_manager_and_repreprocess():
 
 
 @pytest.mark.mpi
+def test_distributed_analyze_once_factorize_multiple():
+    """Distributed Schwarz analyzes once and factorizes multiple shifted matrices."""
+    _configure_block_comm(comm.size)
+    a_full, op = _grid_problem(nx=8, ny=2, partitions=(4, 1, 1), hops=1, seed=42)
+    n = a_full.shape[0]
+    offsets = _row_offsets(n, comm.block.size)
+    start, end = int(offsets[comm.block.rank]), int(offsets[comm.block.rank + 1])
+
+    x = xp.ones(n, dtype=xp.complex128)
+    a_shifted = (
+        a_full + sparse.eye(n, format="csr", dtype=xp.complex128) * 1.5
+    ).tocsr()
+
+    ref1 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref1.preprocess(a_full)
+    ref2 = SchwarzPreconditioner(op, SuperLU, cap_strength=0.5, mode="ras")
+    ref2.preprocess(a_shifted)
+
+    with SchwarzPreconditioner(
+        op, SuperLU, cap_strength=0.5, mode="ras", comm=comm.block
+    ) as dist:
+        dist.analyze(a_full[start:end, :])
+        assert dist.is_analyzed
+        assert not dist.is_factorized
+
+        dist.factorize(a_full[start:end, :])
+        xp.testing.assert_allclose(
+            dist @ x[start:end], (ref1 @ x)[start:end], atol=1e-12
+        )
+
+        dist.factorize(a_shifted[start:end, :])
+        xp.testing.assert_allclose(
+            dist @ x[start:end], (ref2 @ x)[start:end], atol=1e-12
+        )
+
+        dist.reset()
+        assert not dist.is_analyzed
+        assert not dist.is_factorized
+
+    ref1.close()
+    ref2.close()
+
+
+@pytest.mark.mpi
 @pytest.mark.parametrize("mode", ["ras", "weighted"])
 @pytest.mark.parametrize("precond_side", ["right", "left"])
 def test_distributed_block_gmres_integration(mode: str, precond_side: str):

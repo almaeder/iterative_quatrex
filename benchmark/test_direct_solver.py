@@ -43,6 +43,19 @@ from qttools.wave_function_solver import (
 from qttools.wave_function_solver.cudss import cudss_available
 from qttools.wave_function_solver.petsc import petsc_available
 
+DEFAULT_STRUMPACK_OPTIONS: dict[str, Any] = {
+    "Matching": "NONE",
+    "KrylovSolver": "DIRECT",
+    "SymmetricPattern": True,
+    "ReorderingMethod": "NATURAL",  # "METIS", #
+    "UseMatsolve": True,
+}
+DEFAULT_STRUMPACK_ARGS = (
+    "--sp_enable_replace_tiny_pivots "
+    "--sp_amalgamation_threshold 2 "
+    "--sp_dense_tile_size 1024"
+)
+
 
 def _resolve_solver_class(
     solver_name: str, subcomm: _SubCommunicator
@@ -103,6 +116,8 @@ def _create_direct_solver(
     matrix_dtype: xp.dtype,
     matrix_property: str,
     matrix_view: str,
+    strumpack_options: dict[str, Any] | None = None,
+    strumpack_args: str | Sequence[str] | None = None,
 ) -> WFSolver:
     """Instantiates a configured ``WFSolver`` for serial or distributed execution."""
     subcomm = system.comm
@@ -112,6 +127,15 @@ def _create_direct_solver(
     solver_options: dict[str, Any] = {}
     if system.config.electron.solver.petsc_options is not None:
         solver_options["petsc_options"] = system.config.electron.solver.petsc_options
+    if solver_name == "strumpack":
+        solver_options["strumpack_options"] = (
+            dict(DEFAULT_STRUMPACK_OPTIONS)
+            if strumpack_options is None
+            else dict(strumpack_options)
+        )
+        solver_options["strumpack_args"] = (
+            DEFAULT_STRUMPACK_ARGS if strumpack_args is None else strumpack_args
+        )
 
     return configure_solver(
         solver_name,
@@ -165,6 +189,8 @@ def run_benchmark(
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
     log_memory: bool = False,
+    strumpack_options: dict[str, Any] | None = None,
+    strumpack_args: str | Sequence[str] | None = None,
 ) -> Path | None:
     """Benchmarks direct wave function solver phases across energy points.
 
@@ -268,6 +294,8 @@ def run_benchmark(
             matrix_dtype=matrix_dtype,
             matrix_property=matrix_property,
             matrix_view=matrix_view,
+            strumpack_options=strumpack_options,
+            strumpack_args=strumpack_args,
         ) as solver:
             for energy in energy_list:
                 sync_and_barrier(subcomm)
@@ -295,6 +323,8 @@ def run_benchmark(
                             matrix_dtype=matrix_dtype,
                             matrix_property=matrix_property,
                             matrix_view=matrix_view,
+                            strumpack_options=strumpack_options,
+                            strumpack_args=strumpack_args,
                         ) as w_solver:
                             w_solver.analyze(a_sp)
                             w_solver.factorize(a_sp)

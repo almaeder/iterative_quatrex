@@ -18,6 +18,27 @@ def _parse_chunk_iters(raw: str) -> list[int]:
 
 
 def _parse_schwarz_row(raw: dict[str, str]) -> dict:
+    has_split_pre = "t_analyze" in raw and "t_factorize" in raw
+    sample = int(raw["sample"]) if raw.get("sample", "").strip() else 0
+    if has_split_pre:
+        t_analyze = float(raw["t_analyze"])
+        t_factorize = float(raw["t_factorize"])
+        t_pre = (
+            float(raw["t_pre"])
+            if raw.get("t_pre", "").strip()
+            else (t_analyze + t_factorize)
+        )
+        reanalyzed = (
+            raw["reanalyzed"].strip().lower() == "true"
+            if raw.get("reanalyzed", "").strip()
+            else (t_analyze > 0.0)
+        )
+    else:
+        t_pre = float(raw["t_pre"])
+        t_analyze = 0.0
+        t_factorize = t_pre
+        reanalyzed = True
+
     return {
         "device": raw["device"],
         "backend": raw["backend"],
@@ -26,6 +47,9 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "matrix_dtype": raw["matrix_dtype"],
         "precond_dtype": raw["precond_dtype"],
         "energy": float(raw["energy"]),
+        "sample": sample,
+        "reanalyzed": reanalyzed,
+        "has_split_pre": has_split_pre,
         "domain_size": float(raw["domain_size"]),
         "overlap": float(raw["overlap"]),
         "partitions": raw["partitions"],
@@ -39,7 +63,9 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "total_matvecs": int(raw["total_matvecs"]),
         "max_rel_res": float(raw["max_rel_res"]),
         "t_assemble": float(raw["t_assemble"]),
-        "t_pre": float(raw["t_pre"]),
+        "t_analyze": t_analyze,
+        "t_factorize": t_factorize,
+        "t_pre": t_pre,
         "t_solve": float(raw["t_solve"]),
     }
 
@@ -76,10 +102,10 @@ def load_all_rows(csv_paths: list[Path]) -> tuple[list[dict], list[dict]]:
         with open(path, "r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             fieldnames = set(reader.fieldnames or [])
-            if "t_factorize" in fieldnames:
+            if "solver" in fieldnames and "t_factorize" in fieldnames:
                 for raw in reader:
                     direct_rows.append(_parse_direct_row(raw))
-            elif "t_pre" in fieldnames:
+            elif "cap_strength" in fieldnames:
                 for raw in reader:
                     schwarz_rows.append(_parse_schwarz_row(raw))
     return schwarz_rows, direct_rows
@@ -101,12 +127,16 @@ def plot_iteration_sweep(
     if not group_rows:
         return
 
-    group_rows = sorted(group_rows, key=lambda r: r["energy"])
-    valid_energies = [r["energy"] for r in group_rows]
-    iters_per_chunk = [r["chunk_iters"] for r in group_rows]
-    residuals = [r["max_rel_res"] for r in group_rows]
+    by_energy: dict[float, list[dict]] = defaultdict(list)
+    for r in group_rows:
+        by_energy[r["energy"]].append(r)
 
-    fig, axes = plt.subplots(2, 1, sharex=True)
+    valid_energies = sorted(by_energy.keys())
+    iters_per_chunk = [by_energy[e][0]["chunk_iters"] for e in valid_energies]
+    residuals = [max(r["max_rel_res"] for r in by_energy[e]) for e in valid_energies]
+    rhs_cols = [by_energy[e][0]["rhs_cols"] for e in valid_energies]
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8.5, 7.5))
 
     if len(valid_energies) > 1:
         diffs = np.diff(sorted(set(valid_energies)))
@@ -139,10 +169,15 @@ def plot_iteration_sweep(
     axes[0].grid()
 
     axes[1].plot(valid_energies, residuals, marker="o")
-    axes[1].set_xlabel("Energy (eV)")
     axes[1].set_ylabel("Max relative residual")
     axes[1].set_yscale("log")
     axes[1].grid()
+
+    axes[2].plot(valid_energies, rhs_cols, marker="d", color="C3")
+    axes[2].set_xlabel("Energy (eV)")
+    axes[2].set_ylabel("RHS columns")
+    axes[2].set_ylim(bottom=0)
+    axes[2].grid()
 
     fig.suptitle(title)
     fig.tight_layout()
@@ -151,33 +186,277 @@ def plot_iteration_sweep(
     plt.close(fig)
 
 
+def _aggregate_by_energy(
+    rows: list[dict],
+) -> tuple[list[float], dict[float, list[dict]]]:
+    """Groups rows by energy and returns sorted energies with their sample lists."""
+    by_energy: dict[float, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_energy[r["energy"]].append(r)
+    return sorted(by_energy.keys()), by_energy
+
+
+def _plot_series_with_samples(
+    ax: plt.Axes,
+    energies: list[float],
+    samples_by_energy: list[list[float]],
+    *,
+    color: str,
+    marker: str,
+    label: str,
+    filled_mask: list[bool] | None = None,
+) -> None:
+    """Plots mean values vs. energy, plus min-max band and scatter when multi-sample."""
+    means = [float(np.mean(vals)) for vals in samples_by_energy]
+    mins = [float(np.min(vals)) for vals in samples_by_energy]
+    maxs = [float(np.max(vals)) for vals in samples_by_energy]
+    has_multi = any(len(vals) > 1 for vals in samples_by_energy)
+
+    if filled_mask is None:
+        ax.plot(energies, means, marker=marker, color=color, label=label, zorder=3)
+    else:
+        ax.plot(energies, means, linestyle="--", color=color, alpha=0.55, zorder=2)
+        filled_e = [e for e, flag in zip(energies, filled_mask) if flag]
+        filled_v = [m for m, flag in zip(means, filled_mask) if flag]
+        hollow_e = [e for e, flag in zip(energies, filled_mask) if not flag]
+        hollow_v = [m for m, flag in zip(means, filled_mask) if not flag]
+        if filled_e:
+            ax.scatter(
+                filled_e,
+                filled_v,
+                color=color,
+                marker=marker,
+                label=f"{label} (analyzed)",
+                zorder=4,
+            )
+        if hollow_e:
+            ax.scatter(
+                hollow_e,
+                hollow_v,
+                facecolors="none",
+                edgecolors=color,
+                marker=marker,
+                label=f"{label} (reused)",
+                zorder=4,
+            )
+
+    if has_multi:
+        ax.fill_between(energies, mins, maxs, color=color, alpha=0.18, zorder=1)
+        for e, vals in zip(energies, samples_by_energy):
+            if len(vals) > 1:
+                ax.scatter(
+                    [e] * len(vals),
+                    vals,
+                    color=color,
+                    s=14,
+                    alpha=0.45,
+                    zorder=2,
+                )
+
+
 def plot_timing_comparison(
     rows_by_cap: dict[float, list[dict]],
     *,
     title: str,
     output_path: Path,
 ) -> None:
-    """Plots preprocess and GMRES solve wall times vs. energy across CAP strengths."""
+    """Plots Schwarz phase wall times vs. energy across CAP strengths."""
     if not rows_by_cap:
         return
 
-    fig, axes = plt.subplots(2, 1, sharex=True)
+    has_split = any(
+        r["has_split_pre"] for cap_rows in rows_by_cap.values() for r in cap_rows
+    )
+
+    rhs_series: list[tuple[float, list[float], list[int]]] = []
     for cap, cap_rows in sorted(rows_by_cap.items()):
-        cap_rows = sorted(cap_rows, key=lambda r: r["energy"])
-        energies = [r["energy"] for r in cap_rows]
-        t_pre = [r["t_pre"] for r in cap_rows]
-        t_solve = [r["t_solve"] for r in cap_rows]
-        axes[0].plot(energies, t_pre, marker="o", label=f"cap={cap} eV")
-        axes[1].plot(energies, t_solve, marker="o", label=f"cap={cap} eV")
+        energies, by_energy = _aggregate_by_energy(cap_rows)
+        rhs_cols = [by_energy[e][0]["rhs_cols"] for e in energies]
+        rhs_series.append((cap, energies, rhs_cols))
 
-    axes[0].set_ylabel("Preprocess time (s)")
-    axes[0].grid()
-    axes[0].legend()
+    rhs_varies_by_cap = len({(tuple(es), tuple(rc)) for _, es, rc in rhs_series}) > 1
 
-    axes[1].set_xlabel("Energy (eV)")
-    axes[1].set_ylabel("GMRES solve time (s)")
-    axes[1].grid()
-    axes[1].legend()
+    if has_split:
+        fig, axes = plt.subplots(4, 1, sharex=True, figsize=(8.5, 9.5))
+        for idx, (cap, cap_rows) in enumerate(sorted(rows_by_cap.items())):
+            color = f"C{idx % 10}"
+            energies, by_energy = _aggregate_by_energy(cap_rows)
+            an_samples = [[r["t_analyze"] for r in by_energy[e]] for e in energies]
+            fac_samples = [[r["t_factorize"] for r in by_energy[e]] for e in energies]
+            sol_samples = [[r["t_solve"] for r in by_energy[e]] for e in energies]
+            reanalyzed_mask = [
+                any(r["reanalyzed"] for r in by_energy[e]) for e in energies
+            ]
+            lbl = f"cap={cap} eV"
+
+            _plot_series_with_samples(
+                axes[0],
+                energies,
+                an_samples,
+                color=color,
+                marker="o",
+                label=lbl,
+                filled_mask=reanalyzed_mask,
+            )
+            _plot_series_with_samples(
+                axes[1],
+                energies,
+                fac_samples,
+                color=color,
+                marker="s",
+                label=lbl,
+            )
+            _plot_series_with_samples(
+                axes[2],
+                energies,
+                sol_samples,
+                color=color,
+                marker="^",
+                label=lbl,
+            )
+
+        axes[0].set_ylabel("Analyze time (s)")
+        axes[0].set_ylim(bottom=0)
+        axes[0].grid()
+        axes[0].legend()
+
+        axes[1].set_ylabel("Factorize time (s)")
+        axes[1].set_ylim(bottom=0)
+        axes[1].grid()
+        axes[1].legend()
+
+        axes[2].set_ylabel("GMRES solve time (s)")
+        axes[2].set_ylim(bottom=0)
+        axes[2].grid()
+        axes[2].legend()
+
+        rhs_ax = axes[3]
+    else:
+        fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8.5, 7.5))
+        for idx, (cap, cap_rows) in enumerate(sorted(rows_by_cap.items())):
+            color = f"C{idx % 10}"
+            energies, by_energy = _aggregate_by_energy(cap_rows)
+            pre_samples = [[r["t_pre"] for r in by_energy[e]] for e in energies]
+            sol_samples = [[r["t_solve"] for r in by_energy[e]] for e in energies]
+            lbl = f"cap={cap} eV"
+            _plot_series_with_samples(
+                axes[0], energies, pre_samples, color=color, marker="o", label=lbl
+            )
+            _plot_series_with_samples(
+                axes[1], energies, sol_samples, color=color, marker="o", label=lbl
+            )
+
+        axes[0].set_ylabel("Preprocess time (s)")
+        axes[0].set_ylim(bottom=0)
+        axes[0].grid()
+        axes[0].legend()
+
+        axes[1].set_ylabel("GMRES solve time (s)")
+        axes[1].set_ylim(bottom=0)
+        axes[1].grid()
+        axes[1].legend()
+
+        rhs_ax = axes[2]
+
+    if rhs_varies_by_cap:
+        for idx, (cap, energies, rhs_cols) in enumerate(rhs_series):
+            rhs_ax.plot(
+                energies,
+                rhs_cols,
+                marker="d",
+                color=f"C{idx % 10}",
+                label=f"cap={cap} eV",
+            )
+        rhs_ax.legend()
+    else:
+        _, energies, rhs_cols = rhs_series[0]
+        rhs_ax.plot(energies, rhs_cols, marker="d", color="C3")
+
+    rhs_ax.set_xlabel("Energy (eV)")
+    rhs_ax.set_ylabel("RHS columns")
+    rhs_ax.set_ylim(bottom=0)
+    rhs_ax.grid()
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+
+
+def plot_schwarz_phase_breakdown(
+    groups_by_label: dict[str, list[dict]],
+    *,
+    title: str,
+    output_path: Path,
+) -> None:
+    """Plots stacked bar charts of total and per-energy Schwarz phase times."""
+    if not groups_by_label:
+        return
+
+    labels = sorted(groups_by_label.keys())
+    x = np.arange(len(labels))
+
+    tot_an = np.zeros(len(labels), dtype=float)
+    tot_fac = np.zeros(len(labels), dtype=float)
+    tot_sol = np.zeros(len(labels), dtype=float)
+    mean_an = np.zeros(len(labels), dtype=float)
+    mean_fac = np.zeros(len(labels), dtype=float)
+    mean_sol = np.zeros(len(labels), dtype=float)
+
+    for idx, label in enumerate(labels):
+        energies, by_energy = _aggregate_by_energy(groups_by_label[label])
+        e_an = [
+            float(np.mean([r["t_analyze"] for r in by_energy[e]])) for e in energies
+        ]
+        e_fac = [
+            float(np.mean([r["t_factorize"] for r in by_energy[e]])) for e in energies
+        ]
+        e_sol = [float(np.mean([r["t_solve"] for r in by_energy[e]])) for e in energies]
+        analyzed_an = [
+            float(np.mean([r["t_analyze"] for r in by_energy[e] if r["reanalyzed"]]))
+            for e in energies
+            if any(r["reanalyzed"] for r in by_energy[e])
+        ]
+
+        tot_an[idx] = float(np.sum(e_an))
+        tot_fac[idx] = float(np.sum(e_fac))
+        tot_sol[idx] = float(np.sum(e_sol))
+        mean_an[idx] = float(np.mean(analyzed_an)) if analyzed_an else 0.0
+        mean_fac[idx] = float(np.mean(e_fac)) if e_fac else 0.0
+        mean_sol[idx] = float(np.mean(e_sol)) if e_sol else 0.0
+
+    width = min(0.6, 0.8 / max(1, len(labels) / 3))
+    fig, axes = plt.subplots(1, 2, figsize=(max(9.0, 2.2 * len(labels) + 4.0), 5.0))
+
+    for ax, (an, fac, sol), subtitle in (
+        (axes[0], (tot_an, tot_fac, tot_sol), "Total across energies"),
+        (
+            axes[1],
+            (mean_an, mean_fac, mean_sol),
+            "Mean per phase (analyzed / energy)",
+        ),
+    ):
+        ax.bar(x, an, width=width, label="Analyze", color="C0")
+        ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
+        ax.bar(x, sol, width=width, bottom=an + fac, label="GMRES Solve", color="C2")
+        totals = an + fac + sol
+        for xi, tot in zip(x, totals):
+            ax.text(
+                xi,
+                tot,
+                f"{tot:.3f}s",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=20, ha="right")
+        ax.set_ylabel("Wall time (s)")
+        ax.set_title(subtitle)
+        ax.set_ylim(bottom=0, top=max(float(np.max(totals)) * 1.15, 1e-6))
+        ax.grid(axis="y")
+        ax.legend()
 
     fig.suptitle(title)
     fig.tight_layout()
@@ -369,6 +648,9 @@ def generate_plots(
     timing_groups: dict[tuple, dict[float, list[dict]]] = defaultdict(
         lambda: defaultdict(list)
     )
+    schwarz_by_device: dict[str, dict[str, list[dict]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
 
     for r in rows:
         sweep_key = (
@@ -395,6 +677,14 @@ def generate_plots(
             r["chunk_size"],
         )
         timing_groups[timing_key][r["cap_strength"]].append(r)
+
+        if r["has_split_pre"]:
+            obc_tag = "lowrank" if r["low_rank_obc"] else "fullobc"
+            cfg_label = (
+                f"{r['backend']} r{r['n_ranks']} {obc_tag} "
+                f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']}"
+            )
+            schwarz_by_device[r["device"]][cfg_label].append(r)
 
     for key, group_rows in sweep_groups.items():
         (
@@ -446,6 +736,15 @@ def generate_plots(
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, chunk={chunk_size}"
             ),
+            output_path=out_path,
+        )
+        written.append(out_path)
+
+    for device, groups_by_label in schwarz_by_device.items():
+        out_path = _device_dir(device) / f"schwarz_breakdown_{device}.png"
+        plot_schwarz_phase_breakdown(
+            groups_by_label,
+            title=f"{device} — Schwarz Phase Breakdown",
             output_path=out_path,
         )
         written.append(out_path)

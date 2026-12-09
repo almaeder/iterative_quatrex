@@ -16,6 +16,16 @@ from qttools.wave_function_solver.solver import WFSolver
 profiler = Profiler()
 
 
+def _same_sparsity_pattern(a: sparse.spmatrix, b: sparse.spmatrix) -> bool:
+    """Checks whether two sorted CSR/CSC matrices share the same sparsity pattern."""
+    return (
+        a.shape == b.shape
+        and a.nnz == b.nnz
+        and bool(xp.array_equal(a.indptr, b.indptr))
+        and bool(xp.array_equal(a.indices, b.indices))
+    )
+
+
 class SchwarzPreconditioner(sparse.linalg.LinearOperator):
     """Single-level overlapping Schwarz preconditioner.
 
@@ -122,20 +132,23 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             solver_factory() for _ in range(self.local_overlapping.n_domains)
         ]
         self._submatrices: list | None = None
+        self._is_analyzed: bool = False
+        self._is_factorized: bool = False
 
-    @profiler.profile(label="SchwarzPreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
-        """Extract domain submatrices, add CAP, and factorize locally.
+    @property
+    def is_analyzed(self) -> bool:
+        """Whether symbolic analysis has been completed for all subdomains."""
+        return self._is_analyzed
 
-        Parameters
-        ----------
-        a : sparse.spmatrix or DCSX
-            System matrix. In serial mode, the full matrix of shape
-            ``(n_orbitals, n_orbitals)``. In distributed mode, the local
-            row-block slice of shape ``(n_local_rows, n_orbitals)``. If
-            ``DCSX``, it must be full (``symmetry=None``) and allocated.
+    @property
+    def is_factorized(self) -> bool:
+        """Whether numerical factorization has been completed for all subdomains."""
+        return self._is_factorized
 
-        """
+    def _extract_submatrices(
+        self, a: sparse.spmatrix | DCSX
+    ) -> list[sparse.spmatrix | None]:
+        """Redistributes ``a``, extracts subdomain matrices, and adds CAP."""
         if self.redistributor is not None:
             a_csr = self.redistributor.redistribute_matrix(
                 a, filter_cols=True, dtype=self.dtype
@@ -143,14 +156,13 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         else:
             a_csr = _to_local_csr(a, self.shape, dtype=self.dtype)
 
-        submatrices = []
+        submatrices: list[sparse.spmatrix | None] = []
         for k, idx in enumerate(self.local_overlapping.indices):
             if idx.size == 0:
                 submatrices.append(None)
                 continue
 
-            solver = self._solvers[k]
-            fmt = solver.preferred_format
+            fmt = self._solvers[k].preferred_format
             a_rows = a_csr[idx, :]
             a_k = a_rows[:, idx].astype(self.dtype, copy=False).asformat(fmt)
             del a_rows
@@ -163,22 +175,136 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 a_k = (a_k + cap).asformat(fmt)
                 del cap
 
+            a_k.sort_indices()
             if fmt == "csr":
                 a_k.indptr = a_k.indptr.astype(xp.int32, copy=False)
                 a_k.indices = a_k.indices.astype(xp.int32, copy=False)
 
-            solver.analyze(a_k)
-            solver.factorize(a_k)
             submatrices.append(a_k)
 
         del a_csr
+        return submatrices
+
+    @profiler.profile(label="SchwarzPreconditioner: analyze", level="default")
+    def analyze(self, a: sparse.spmatrix | DCSX) -> None:
+        """Extracts subdomain sparsity patterns and runs symbolic analysis.
+
+        Calling ``analyze`` caches the subdomain sparsity templates (keeping
+        ``indptr`` and ``indices`` buffers pinned for solvers such as cuDSS),
+        invalidates any previous numerical factorization, and sets
+        :attr:`is_analyzed` to ``True``.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            System matrix. In serial mode, the full matrix of shape
+            ``(n_orbitals, n_orbitals)``. In distributed mode, the local
+            row-block slice of shape ``(n_local_rows, n_orbitals)``. If
+            ``DCSX``, it must be full (``symmetry=None``) and allocated.
+
+        """
+        submatrices = self._extract_submatrices(a)
+        for k, a_k in enumerate(submatrices):
+            if a_k is None:
+                continue
+            self._solvers[k].analyze(a_k)
+
         self._submatrices = submatrices
+        self._is_analyzed = True
+        self._is_factorized = False
+
+    @profiler.profile(label="SchwarzPreconditioner: factorize", level="default")
+    def factorize(self, a: sparse.spmatrix | DCSX) -> None:
+        """Updates subdomain numerical values and runs numerical factorization.
+
+        Requires :meth:`analyze` to have been called first on a matrix with
+        the same subdomain sparsity patterns. Updates ``data`` on the cached
+        subdomain templates in place so ``indptr`` and ``indices`` device
+        buffer addresses remain unchanged for symbolic analysis reuse.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            System matrix with the same sparsity pattern as in
+            :meth:`analyze`.
+
+        """
+        if not self._is_analyzed or self._submatrices is None:
+            raise RuntimeError(
+                "SchwarzPreconditioner must be analyzed before factorizing. "
+                "Call analyze(a) first."
+            )
+
+        new_submatrices = self._extract_submatrices(a)
+
+        for k, a_k in enumerate(new_submatrices):
+            if a_k is None:
+                continue
+            cached = self._submatrices[k]
+            if cached is None or not _same_sparsity_pattern(cached, a_k):
+                raise ValueError(
+                    f"Subdomain {k} sparsity pattern changed since analyze(). "
+                    "Call analyze(a) again before factorizing."
+                )
+
+        for k, a_k in enumerate(new_submatrices):
+            if a_k is None:
+                continue
+            cached = self._submatrices[k]
+            cached.data = a_k.data
+            self._solvers[k].factorize(cached)
+
+        self._is_factorized = True
+
+    @profiler.profile(label="SchwarzPreconditioner: preprocess", level="default")
+    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
+        """Extracts subdomain matrices, analyzes if needed, and factorizes.
+
+        Convenience method combining :meth:`analyze` and :meth:`factorize`
+        in a single matrix redistribution/extraction pass. If the
+        preconditioner has already been analyzed and a subdomain's sparsity
+        pattern is unchanged, symbolic analysis is reused automatically.
+
+        Parameters
+        ----------
+        a : sparse.spmatrix or DCSX
+            System matrix. In serial mode, the full matrix of shape
+            ``(n_orbitals, n_orbitals)``. In distributed mode, the local
+            row-block slice of shape ``(n_local_rows, n_orbitals)``. If
+            ``DCSX``, it must be full (``symmetry=None``) and allocated.
+
+        """
+        new_submatrices = self._extract_submatrices(a)
+        if self._submatrices is None:
+            self._submatrices = [None] * len(new_submatrices)
+
+        for k, a_k in enumerate(new_submatrices):
+            if a_k is None:
+                self._submatrices[k] = None
+                continue
+
+            cached = self._submatrices[k]
+            if (
+                self._is_analyzed
+                and cached is not None
+                and _same_sparsity_pattern(cached, a_k)
+            ):
+                cached.data = a_k.data
+                self._solvers[k].factorize(cached)
+            else:
+                self._solvers[k].analyze(a_k)
+                self._solvers[k].factorize(a_k)
+                self._submatrices[k] = a_k
+
+        self._is_analyzed = True
+        self._is_factorized = True
 
     @profiler.profile(label="SchwarzPreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
-        if self._submatrices is None:
+        if not self._is_factorized or self._submatrices is None:
             raise RuntimeError(
-                "SchwarzPreconditioner must be preprocessed before applying."
+                "SchwarzPreconditioner must be factorized (or preprocessed) "
+                "before applying."
             )
 
         x = xp.asarray(x, dtype=self.dtype)
@@ -217,11 +343,21 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         return y[:, 0] if is_1d else y
 
+    def reset(self) -> None:
+        """Resets symbolic analysis and factorization state without closing solvers."""
+        for solver in self._solvers:
+            solver.reset()
+        self._submatrices = None
+        self._is_analyzed = False
+        self._is_factorized = False
+
     def close(self) -> None:
         """Releases all subdomain solver resources and cached submatrices."""
         for solver in self._solvers:
             solver.close()
         self._submatrices = None
+        self._is_analyzed = False
+        self._is_factorized = False
 
     def __enter__(self) -> Self:
         return self

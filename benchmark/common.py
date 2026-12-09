@@ -169,6 +169,9 @@ class SolveResult:
     t_assemble: float
     t_pre: float
     t_solve: float
+    t_analyze: float = 0.0
+    t_factorize: float = 0.0
+    reanalyzed: bool = False
 
 
 @dataclass
@@ -182,6 +185,8 @@ class BenchmarkRow:
     matrix_dtype: str
     precond_dtype: str
     energy: float
+    sample: int
+    reanalyzed: bool
     domain_size: float
     overlap: float
     partitions: str
@@ -195,6 +200,8 @@ class BenchmarkRow:
     total_matvecs: int
     max_rel_res: float
     t_assemble: float
+    t_analyze: float
+    t_factorize: float
     t_pre: float
     t_solve: float
 
@@ -319,6 +326,46 @@ def build_verified_partition(
     return partitions, overlapping, redistributor
 
 
+def timed_analyze(
+    precond: Any,
+    a_mat: Any,
+    *,
+    subcomm: _SubCommunicator | None = None,
+    profiler: Profiler | None = None,
+    label: str = "analyze",
+) -> float:
+    """Times ``precond.analyze(a_mat)`` with GPU sync and MPI barrier."""
+    sync_and_barrier(subcomm)
+    t0 = time.perf_counter()
+    if profiler is not None:
+        with profiler.profile_range(label, level="default", comm=subcomm):
+            precond.analyze(a_mat)
+    else:
+        precond.analyze(a_mat)
+    sync_and_barrier(subcomm)
+    return max_time_across_ranks(time.perf_counter() - t0, subcomm)
+
+
+def timed_factorize(
+    precond: Any,
+    a_mat: Any,
+    *,
+    subcomm: _SubCommunicator | None = None,
+    profiler: Profiler | None = None,
+    label: str = "factorize",
+) -> float:
+    """Times ``precond.factorize(a_mat)`` with GPU sync and MPI barrier."""
+    sync_and_barrier(subcomm)
+    t0 = time.perf_counter()
+    if profiler is not None:
+        with profiler.profile_range(label, level="default", comm=subcomm):
+            precond.factorize(a_mat)
+    else:
+        precond.factorize(a_mat)
+    sync_and_barrier(subcomm)
+    return max_time_across_ranks(time.perf_counter() - t0, subcomm)
+
+
 def timed_preprocess(
     precond: Any,
     a_mat: Any,
@@ -351,15 +398,19 @@ def solve_energy_point(
     restart: int,
     maxiter: int,
     chunk_size: int | None,
-    t_pre: float,
+    t_pre: float | None = None,
+    t_analyze: float = 0.0,
+    t_factorize: float = 0.0,
+    reanalyzed: bool = False,
     t_assemble: float = 0.0,
     profiler: Profiler | None = None,
     log_memory: bool = False,
 ) -> SolveResult:
     """Solves ``A X = B`` with distributed Block GMRES for one energy point.
 
-    Assumes ``precond.preprocess(a_mat)`` has already been executed so that
-    a single factorization can be reused across multiple ``chunk_size`` runs.
+    Assumes ``precond`` has already been factorized (via ``analyze`` +
+    ``factorize`` or ``preprocess``) so that a single factorization can be
+    reused across multiple ``chunk_size`` runs.
     """
     sync_and_barrier(subcomm)
     t1 = time.perf_counter()
@@ -423,6 +474,9 @@ def solve_energy_point(
     del history, col_residuals
     free_mempool()
 
+    resolved_t_pre = (
+        float(t_analyze) + float(t_factorize) if t_pre is None else float(t_pre)
+    )
     return SolveResult(
         energy=float(energy),
         rhs_cols=n_cols,
@@ -432,6 +486,9 @@ def solve_energy_point(
         total_matvecs=total_matvecs,
         max_rel_res=max_rel_res,
         t_assemble=float(t_assemble),
-        t_pre=float(t_pre),
+        t_pre=resolved_t_pre,
         t_solve=float(t_solve),
+        t_analyze=float(t_analyze),
+        t_factorize=float(t_factorize),
+        reanalyzed=bool(reanalyzed),
     )

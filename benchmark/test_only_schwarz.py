@@ -24,7 +24,8 @@ from common import (
     print_memory_usage,
     solve_energy_point,
     sync_and_barrier,
-    timed_preprocess,
+    timed_analyze,
+    timed_factorize,
 )
 from generate import BenchmarkSystem
 from plot_results import generate_plots
@@ -58,6 +59,8 @@ def run_benchmark(
     rtol: float = 1e-6,
     restart: int = 100,
     maxiter: int = 100,
+    reanalyze: bool = False,
+    n_samples: int = 1,
     warmup: bool = False,
     save_plots: bool = True,
     save_partition_plots: bool = True,
@@ -97,9 +100,19 @@ def run_benchmark(
         GMRES restart parameter.
     maxiter : int, optional
         Maximum number of GMRES outer cycles.
+    reanalyze : bool, optional
+        If ``True``, resets the preconditioner before every sample at every
+        energy point so ``analyze()`` is timed every time. If ``False``
+        (default), mirrors ``QTBM`` by sampling ``analyze()`` ``n_samples``
+        times beforehand on the first valid energy point and reusing
+        symbolic analysis afterward (only updating numerical values).
+    n_samples : int, optional
+        Number of timed repetitions for beforehand symbolic analysis and
+        per-energy factorization and GMRES solves. Default is ``1``.
     warmup : bool, optional
-        If ``True``, performs one untimed warmup preprocess + solve on the
-        first valid energy point to avoid first-call JIT/NCCL overhead.
+        If ``True``, performs one untimed warmup analyze + factorize + solve
+        using a separate temporary preconditioner on the first valid energy
+        point to avoid first-call JIT/NCCL overhead.
     save_plots : bool, optional
         If ``True`` (default), generates Schwarz iteration and timing plots
         on rank 0 into ``output_dir / device_name / "plots"`` at the end of
@@ -170,168 +183,223 @@ def run_benchmark(
                 (overlap, domain_size, partitions, overlapping, redistributor)
             )
 
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+
+    energy_list = [float(e) for e in energies]
     warmed_up = not warmup
 
-    # Energy-outer loop: assemble each energy's OBC + DCSX system matrix once on the fly.
-    for energy in [float(e) for e in energies]:
-        sync_and_barrier(subcomm)
-        t_asm0 = time.perf_counter()
-        with system.assemble_energy(energy) as (a_mat, rhs):
-            sync_and_barrier(subcomm)
-            t_assemble = max_time_across_ranks(time.perf_counter() - t_asm0, subcomm)
+    # Keep one SchwarzPreconditioner alive per (partition, cap_strength) across energies
+    # so symbolic analysis is reused while bounding GPU memory footprint.
+    for (
+        overlap,
+        domain_size,
+        partitions,
+        overlapping,
+        redistributor,
+    ) in partition_configs:
+        for cap_strength in cap_strengths:
+            cap_val = float(cap_strength)
+            precond_is_complex = (cap_val != 0.0) or (not system.system_matrix_is_real)
+            precond_dtype = xp.complex128 if precond_is_complex else xp.float64
 
-            if a_mat is None or rhs is None:
-                continue
-
-            if not warmed_up:
-                _, _, _, w_ov, w_redist = partition_configs[0]
-                w_cap = float(cap_strengths[0])
-                w_complex = (w_cap != 0.0) or (not system.system_matrix_is_real)
-                w_dtype = xp.complex128 if w_complex else xp.float64
-                w_rhs = prepare_rhs_for_precond(
-                    rhs,
-                    system_matrix_is_real=system.system_matrix_is_real,
-                    precond_is_complex=w_complex,
-                )
-                with SchwarzPreconditioner(
-                    w_ov,
-                    wf_solver_factory,
-                    cap_strength=w_cap,
-                    mode="ras",
-                    dtype=w_dtype,
-                    redistributor=w_redist,
-                ) as w_precond:
-                    w_precond.preprocess(a_mat)
-                    solve_energy_point(
-                        a_mat,
-                        w_rhs,
-                        w_precond,
-                        energy=energy,
-                        n_global_rows=system.n_orbitals,
-                        subcomm=subcomm,
-                        rtol=rtol,
-                        restart=min(restart, 5),
-                        maxiter=1,
-                        chunk_size=chunk_sizes[0],
-                        t_pre=0.0,
-                        t_assemble=0.0,
-                    )
-                free_mempool()
-                warmed_up = True
-
-            for (
-                overlap,
-                domain_size,
-                partitions,
+            with SchwarzPreconditioner(
                 overlapping,
-                redistributor,
-            ) in partition_configs:
-                for cap_strength in cap_strengths:
-                    cap_val = float(cap_strength)
-                    precond_is_complex = (cap_val != 0.0) or (
-                        not system.system_matrix_is_real
-                    )
-                    precond_dtype = xp.complex128 if precond_is_complex else xp.float64
-
-                    rhs_work = prepare_rhs_for_precond(
-                        rhs,
-                        system_matrix_is_real=system.system_matrix_is_real,
-                        precond_is_complex=precond_is_complex,
-                    )
-
-                    with SchwarzPreconditioner(
-                        overlapping,
-                        wf_solver_factory,
-                        cap_strength=cap_val,
-                        mode="ras",
-                        dtype=precond_dtype,
-                        redistributor=redistributor,
-                    ) as precond:
-                        if log_memory:
-                            print_memory_usage(
-                                f"Before schwarz preprocess, E={energy:.3f} eV",
-                                only_zero_rank=True,
-                            )
-
-                        t_pre = timed_preprocess(
-                            precond,
-                            a_mat,
-                            subcomm=subcomm,
-                            profiler=profiler,
-                            label=f"schwarz preprocess, energy={energy}",
+                wf_solver_factory,
+                cap_strength=cap_val,
+                mode="ras",
+                dtype=precond_dtype,
+                redistributor=redistributor,
+            ) as precond:
+                for energy in energy_list:
+                    sync_and_barrier(subcomm)
+                    t_asm0 = time.perf_counter()
+                    with system.assemble_energy(energy) as (a_mat, rhs):
+                        sync_and_barrier(subcomm)
+                        t_assemble = max_time_across_ranks(
+                            time.perf_counter() - t_asm0, subcomm
                         )
 
+                        if a_mat is None or rhs is None:
+                            continue
+
+                        rhs_work = prepare_rhs_for_precond(
+                            rhs,
+                            system_matrix_is_real=system.system_matrix_is_real,
+                            precond_is_complex=precond_is_complex,
+                        )
+
+                        if not warmed_up:
+                            with SchwarzPreconditioner(
+                                overlapping,
+                                wf_solver_factory,
+                                cap_strength=cap_val,
+                                mode="ras",
+                                dtype=precond_dtype,
+                                redistributor=redistributor,
+                            ) as w_precond:
+                                w_precond.analyze(a_mat)
+                                w_precond.factorize(a_mat)
+                                solve_energy_point(
+                                    a_mat,
+                                    rhs_work,
+                                    w_precond,
+                                    energy=energy,
+                                    n_global_rows=system.n_orbitals,
+                                    subcomm=subcomm,
+                                    rtol=rtol,
+                                    restart=min(restart, 5),
+                                    maxiter=1,
+                                    chunk_size=chunk_sizes[0],
+                                    t_pre=0.0,
+                                    t_assemble=0.0,
+                                )
+                            free_mempool()
+                            sync_and_barrier(subcomm)
+                            warmed_up = True
+
                         if log_memory:
                             print_memory_usage(
-                                f"After schwarz preprocess, E={energy:.3f} eV",
+                                f"Before schwarz analyze/factorize, E={energy:.3f} eV",
                                 only_zero_rank=True,
                             )
 
-                        for chunk_size in chunk_sizes:
-                            res = solve_energy_point(
-                                a_mat,
-                                rhs_work,
+                        # When reusing symbolic analysis, collect n_samples timed
+                        # analysis samples beforehand on the first valid energy point,
+                        # leaving precond analyzed after the final sample.
+                        analyze_times: list[float] | None = None
+                        if not reanalyze and not precond.is_analyzed:
+                            analyze_times = []
+                            for sample_idx in range(n_samples):
+                                if sample_idx > 0:
+                                    precond.reset()
+                                t_an = timed_analyze(
+                                    precond,
+                                    a_mat,
+                                    subcomm=subcomm,
+                                    profiler=profiler,
+                                    label=f"schwarz analyze, energy={energy}",
+                                )
+                                analyze_times.append(t_an)
+
+                        for sample_idx in range(n_samples):
+                            if reanalyze:
+                                if precond.is_analyzed:
+                                    precond.reset()
+                                t_analyze = timed_analyze(
+                                    precond,
+                                    a_mat,
+                                    subcomm=subcomm,
+                                    profiler=profiler,
+                                    label=f"schwarz analyze, energy={energy}",
+                                )
+                                did_analyze = True
+                            elif analyze_times is not None:
+                                t_analyze = analyze_times[sample_idx]
+                                did_analyze = True
+                            else:
+                                t_analyze = 0.0
+                                did_analyze = False
+
+                            t_factorize = timed_factorize(
                                 precond,
-                                energy=energy,
-                                n_global_rows=system.n_orbitals,
+                                a_mat,
                                 subcomm=subcomm,
-                                rtol=rtol,
-                                restart=restart,
-                                maxiter=maxiter,
-                                chunk_size=chunk_size,
-                                t_pre=t_pre,
-                                t_assemble=t_assemble,
                                 profiler=profiler,
-                                log_memory=log_memory,
+                                label=f"schwarz factorize, energy={energy}",
                             )
+                            t_pre = t_analyze + t_factorize
 
-                            row = BenchmarkRow(
-                                device=system.name,
-                                backend=backend,
-                                n_ranks=subcomm.size,
-                                low_rank_obc=system.low_rank_obc,
-                                matrix_dtype=str(xp.dtype(a_mat.dtype)),
-                                precond_dtype=str(xp.dtype(precond_dtype)),
-                                energy=res.energy,
-                                domain_size=float(domain_size),
-                                overlap=float(overlap),
-                                partitions="x".join(str(p) for p in partitions),
-                                n_domains=overlapping.n_domains,
-                                cap_strength=cap_val,
-                                chunk_size=(
-                                    "None" if chunk_size is None else str(chunk_size)
-                                ),
-                                rhs_cols=res.rhs_cols,
-                                converged=res.converged,
-                                chunk_iters=";".join(str(i) for i in res.chunk_iters),
-                                max_iters=res.max_iters,
-                                total_matvecs=res.total_matvecs,
-                                max_rel_res=res.max_rel_res,
-                                t_assemble=res.t_assemble,
-                                t_pre=res.t_pre,
-                                t_solve=res.t_solve,
-                            )
-                            append_result_csv(csv_path, row)
-
-                            if comm.rank == 0:
-                                print(
-                                    f"[{system.name} | {backend} r={subcomm.size} "
-                                    f"obc={obc_tag}] E={res.energy:.3f} eV | "
-                                    f"splits={partitions} ov={overlap} cap={cap_val} "
-                                    f"chunk={chunk_size} | "
-                                    f"A={xp.dtype(a_mat.dtype)} M={xp.dtype(precond_dtype)} "
-                                    f"rhs_cols={res.rhs_cols} converged={res.converged} "
-                                    f"chunk_iters={res.chunk_iters} "
-                                    f"max_iters={res.max_iters} "
-                                    f"matvecs={res.total_matvecs} "
-                                    f"max_rel_res={res.max_rel_res:.3e} "
-                                    f"(asm={res.t_assemble:.2f}s, "
-                                    f"pre={res.t_pre:.2f}s, "
-                                    f"solve={res.t_solve:.2f}s)",
-                                    flush=True,
+                            if log_memory and sample_idx == 0:
+                                print_memory_usage(
+                                    f"After schwarz factorize, E={energy:.3f} eV",
+                                    only_zero_rank=True,
                                 )
 
+                            for chunk_size in chunk_sizes:
+                                res = solve_energy_point(
+                                    a_mat,
+                                    rhs_work,
+                                    precond,
+                                    energy=energy,
+                                    n_global_rows=system.n_orbitals,
+                                    subcomm=subcomm,
+                                    rtol=rtol,
+                                    restart=restart,
+                                    maxiter=maxiter,
+                                    chunk_size=chunk_size,
+                                    t_pre=t_pre,
+                                    t_analyze=t_analyze,
+                                    t_factorize=t_factorize,
+                                    reanalyzed=did_analyze,
+                                    t_assemble=t_assemble,
+                                    profiler=profiler,
+                                    log_memory=log_memory and sample_idx == 0,
+                                )
+
+                                row = BenchmarkRow(
+                                    device=system.name,
+                                    backend=backend,
+                                    n_ranks=subcomm.size,
+                                    low_rank_obc=system.low_rank_obc,
+                                    matrix_dtype=str(xp.dtype(a_mat.dtype)),
+                                    precond_dtype=str(xp.dtype(precond_dtype)),
+                                    energy=res.energy,
+                                    sample=sample_idx,
+                                    reanalyzed=res.reanalyzed,
+                                    domain_size=float(domain_size),
+                                    overlap=float(overlap),
+                                    partitions="x".join(str(p) for p in partitions),
+                                    n_domains=overlapping.n_domains,
+                                    cap_strength=cap_val,
+                                    chunk_size=(
+                                        "None"
+                                        if chunk_size is None
+                                        else str(chunk_size)
+                                    ),
+                                    rhs_cols=res.rhs_cols,
+                                    converged=res.converged,
+                                    chunk_iters=";".join(
+                                        str(i) for i in res.chunk_iters
+                                    ),
+                                    max_iters=res.max_iters,
+                                    total_matvecs=res.total_matvecs,
+                                    max_rel_res=res.max_rel_res,
+                                    t_assemble=res.t_assemble,
+                                    t_analyze=res.t_analyze,
+                                    t_factorize=res.t_factorize,
+                                    t_pre=res.t_pre,
+                                    t_solve=res.t_solve,
+                                )
+                                append_result_csv(csv_path, row)
+
+                                if comm.rank == 0:
+                                    sample_str = (
+                                        f" sample={sample_idx + 1}/{n_samples}"
+                                        if n_samples > 1
+                                        else ""
+                                    )
+                                    print(
+                                        f"[{system.name} | {backend} r={subcomm.size} "
+                                        f"obc={obc_tag}] E={res.energy:.3f} eV{sample_str} | "
+                                        f"splits={partitions} ov={overlap} cap={cap_val} "
+                                        f"chunk={chunk_size} | "
+                                        f"A={xp.dtype(a_mat.dtype)} M={xp.dtype(precond_dtype)} "
+                                        f"rhs_cols={res.rhs_cols} converged={res.converged} "
+                                        f"chunk_iters={res.chunk_iters} "
+                                        f"max_iters={res.max_iters} "
+                                        f"matvecs={res.total_matvecs} "
+                                        f"max_rel_res={res.max_rel_res:.3e} "
+                                        f"(asm={res.t_assemble:.2f}s, "
+                                        f"analyze={res.t_analyze:.2f}s, "
+                                        f"fact={res.t_factorize:.2f}s, "
+                                        f"solve={res.t_solve:.2f}s)",
+                                        flush=True,
+                                    )
+
                     free_mempool()
+
+            free_mempool()
 
     sync_and_barrier(subcomm)
     if save_plots and comm.rank == 0 and csv_path.exists():
@@ -392,7 +460,7 @@ def _parse_args() -> argparse.Namespace:
         "--domain-size",
         type=float,
         nargs="+",
-        default=[25.0],
+        default=[50.0],
         help="Target subdomain lengths along transport axis (Angstrom).",
     )
     parser.add_argument(
@@ -412,6 +480,17 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--rtol", type=float, default=1e-6)
     parser.add_argument("--restart", type=int, default=100)
     parser.add_argument("--maxiter", type=int, default=100)
+    parser.add_argument(
+        "--reanalyze",
+        action="store_true",
+        help="Reset preconditioner before every sample at every energy point.",
+    )
+    parser.add_argument(
+        "--n-samples",
+        type=int,
+        default=1,
+        help="Number of timed repetitions for analysis and per-energy factorize/solve.",
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument(
         "--csv-path",
@@ -435,12 +514,12 @@ if __name__ == "__main__":
     args = _parse_args()
 
     device_paths = args.devices or [
-        Path(
-            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_2808a_29088o"
-        ),
-        Path(
-            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
-        ),
+        # Path(
+        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_2808a_29088o"
+        # ),
+        # Path(
+        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
+        # ),
         Path(
             "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
         ),
@@ -465,6 +544,8 @@ if __name__ == "__main__":
             rtol=args.rtol,
             restart=args.restart,
             maxiter=args.maxiter,
+            reanalyze=args.reanalyze,
+            n_samples=args.n_samples,
             warmup=args.warmup,
             save_plots=not args.no_plot,
             save_partition_plots=not args.no_partition_plot,
