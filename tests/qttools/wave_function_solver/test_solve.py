@@ -8,11 +8,13 @@ from qttools.comm.comm import _SubCommunicator
 from qttools.utils.mpi_utils import get_section_sizes
 from qttools.wave_function_solver import (
     SolverState,
+    Strumpack,
     SuperLU,
     Thomas,
     configure_solver,
     cuDSS,
 )
+from qttools.wave_function_solver.strumpack import strumpack_available
 
 from .conftest import WFSolverSpec, nvmath_available
 
@@ -346,6 +348,14 @@ def test_configure_solver():
     )
     assert isinstance(s_thomas, Thomas)
 
+    if strumpack_available:
+        with configure_solver(
+            "strumpack",
+            matrix_dtype=xp.float64,
+            solver_options={"strumpack_options": {"UseMatsolve": True}},
+        ) as s_strumpack:
+            assert isinstance(s_strumpack, Strumpack)
+
     s_auto = configure_solver("auto")
     if xp.__name__ == "cupy" and nvmath_available:
         assert isinstance(s_auto, cuDSS)
@@ -355,6 +365,49 @@ def test_configure_solver():
 
     with pytest.raises(ValueError, match="Unknown direct solver"):
         configure_solver("nonexistent")
+
+
+@pytest.mark.skipif(not strumpack_available, reason="Requires STRUMPACK shim library")
+def test_strumpack_pattern_change():
+    """Tests that STRUMPACK rejects a changed sparsity pattern on factorize()."""
+    a1, b = _assemble_system(27, 3, sparse_format="csr", order="F")
+    a2 = (
+        a1 + sparse.diags([1.0 + 0.5j] * 26, offsets=1, shape=a1.shape, format="csr")
+    ).tocsr()
+
+    with Strumpack() as solver:
+        solver.analyze(a1)
+        solver.factorize(a1)
+        x1 = solver.solve(b)
+        assert xp.allclose(a1 @ x1, b, atol=1e-6)
+
+        assert a2.nnz != a1.nnz
+        with pytest.raises(ValueError, match="Sparsity pattern changed"):
+            solver.factorize(a2)
+
+        solver.analyze(a2)
+        solver.factorize(a2)
+        x2 = solver.solve(b)
+        assert xp.allclose(a2 @ x2, b, atol=1e-6)
+
+
+@pytest.mark.skipif(not strumpack_available, reason="Requires STRUMPACK shim library")
+def test_strumpack_real_system(n: int, m: int):
+    """Tests STRUMPACK with a real float64 system and UseMatsolve."""
+    a, b = _assemble_system(n, m, sparse_format="csr", order="F")
+    a = a.real.astype(xp.float64)
+    b = b.real.astype(xp.float64, order="F")
+
+    with Strumpack(
+        matrix_dtype=xp.float64,
+        strumpack_options={"UseMatsolve": True},
+    ) as solver:
+        solver.analyze(a)
+        solver.factorize(a)
+        x = solver.solve(b)
+
+    assert x.shape == (n, m)
+    assert xp.allclose(a @ x, b, atol=1e-6)
 
 
 @pytest.mark.mpi(min_size=2)

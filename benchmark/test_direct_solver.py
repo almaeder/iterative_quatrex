@@ -33,6 +33,7 @@ from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool, get_host
 from qttools.wave_function_solver import (
     PETSc,
+    Strumpack,
     SuperLU,
     Thomas,
     WFSolver,
@@ -51,6 +52,7 @@ def _resolve_solver_class(
     mapping: dict[str, type[WFSolver]] = {
         "cudss": cuDSS,
         "petsc": PETSc,
+        "strumpack": Strumpack,
         "superlu": SuperLU,
         "thomas": Thomas,
     }
@@ -179,7 +181,8 @@ def run_benchmark(
         Energy points (eV) to assemble and solve on the fly.
     solvers : Sequence[str], optional
         Direct solver names to benchmark (``"auto"``, ``"cudss"``,
-        ``"petsc"``, ``"superlu"``, ``"thomas"``). Defaults to ``("auto",)``.
+        ``"petsc"``, ``"strumpack"``, ``"superlu"``, ``"thomas"``).
+        Defaults to ``("auto",)``.
     low_rank_obc : bool, optional
         If provided, overrides ``config.qtbm.low_rank_obc``.
     reanalyze : bool, optional

@@ -12,6 +12,7 @@ from qttools.wave_function_solver.solver import (
     SolverState,
     WFSolver,
 )
+from qttools.wave_function_solver.strumpack import Strumpack
 from qttools.wave_function_solver.superlu import SuperLU
 from qttools.wave_function_solver.thomas import Thomas
 
@@ -21,6 +22,7 @@ __all__ = [
     "MATRIX_VIEWS",
     "PETSc",
     "SolverState",
+    "Strumpack",
     "SuperLU",
     "Thomas",
     "WFSolver",

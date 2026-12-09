@@ -6,7 +6,15 @@ from dataclasses import dataclass, field
 import pytest
 
 from qttools import xp
-from qttools.wave_function_solver import PETSc, SuperLU, Thomas, WFSolver, cuDSS
+from qttools.wave_function_solver import (
+    PETSc,
+    Strumpack,
+    SuperLU,
+    Thomas,
+    WFSolver,
+    cuDSS,
+)
+from qttools.wave_function_solver.strumpack import strumpack_available
 
 NUM_ROWS = [
     pytest.param(27, id="27-rows"),
@@ -85,6 +93,20 @@ SOLVER_SPECS = [
         id="petsc",
         marks=[
             pytest.mark.skipif(not petsc_available, reason="Requires petsc4py package")
+        ],
+    ),
+    pytest.param(
+        WFSolverSpec(
+            solver_type=Strumpack,
+            order="F",
+            supports_symmetric_upper=False,
+            supports_hermitian_upper=False,
+        ),
+        id="strumpack",
+        marks=[
+            pytest.mark.skipif(
+                not strumpack_available, reason="Requires STRUMPACK shim library"
+            )
         ],
     ),
     pytest.param(
