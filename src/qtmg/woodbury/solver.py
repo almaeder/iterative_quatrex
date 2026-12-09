@@ -1,0 +1,323 @@
+# Copyright (c) 2024-2026 ETH Zurich and the authors of the qtmg package.
+
+"""Sherman-Morrison-Woodbury solver wrapping a base ``WFSolver``."""
+
+from typing import Self
+
+from qtmg.woodbury.low_rank import LowRankUpdate, _complex_dtype_for_real
+from qttools import NDArray, sparse, xp
+from qttools.profiling import Profiler
+from qttools.wave_function_solver.solver import WFSolver
+
+if xp.__name__ == "cupy":
+    from cupyx.scipy import linalg as dense_linalg
+else:
+    from scipy import linalg as dense_linalg
+
+profiler = Profiler()
+
+
+def _real_aware_dense_matmul(w: NDArray, t: NDArray) -> NDArray:
+    """Computes ``w @ t`` using real arithmetic when ``w`` is real and ``t`` is complex."""
+    if xp.issubdtype(w.dtype, xp.floating) and xp.iscomplexobj(t):
+        is_1d = t.ndim == 1
+        t_2d = t[:, None] if is_1d else t
+        out_dtype = xp.result_type(w.dtype, t_2d.dtype)
+        real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
+        t_real = xp.ascontiguousarray(t_2d.astype(out_dtype, copy=False)).view(
+            real_dtype
+        )
+        y_real = w.astype(real_dtype, copy=False) @ t_real
+        y = xp.ascontiguousarray(y_real, dtype=real_dtype).view(
+            _complex_dtype_for_real(real_dtype)
+        )
+        return y[:, 0] if is_1d else y
+    return w @ t
+
+
+def real_aware_solve(solver: WFSolver, b: NDArray) -> NDArray:
+    """Solves :math:`A_0 x = b` using real arithmetic when ``solver`` is real.
+
+    When ``solver.matrix_dtype`` is real floating and ``b`` is complex,
+    views ``b`` of shape ``(n, p)`` as a real array of shape ``(n, 2 * p)``,
+    calls ``solver.solve``, and views the result back as complex.
+
+    Parameters
+    ----------
+    solver : WFSolver
+        Factorized base wave-function solver.
+    b : NDArray
+        Right-hand side vector of shape ``(n,)`` or matrix of shape
+        ``(n, p)``.
+
+    Returns
+    -------
+    NDArray
+        Solution array with the same shape as ``b``.
+
+    """
+    b_arr = xp.asarray(b)
+    solver_dtype = xp.dtype(solver.matrix_dtype)
+    if xp.issubdtype(solver_dtype, xp.floating) and xp.iscomplexobj(b_arr):
+        is_1d = b_arr.ndim == 1
+        b_2d = b_arr[:, None] if is_1d else b_arr
+        if b_2d.shape[1] == 0:
+            return xp.empty(
+                (b_2d.shape[0], 0),
+                dtype=xp.result_type(solver_dtype, b_2d.dtype),
+            )
+        out_dtype = xp.result_type(solver_dtype, b_2d.dtype)
+        real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
+        b_real = xp.ascontiguousarray(b_2d.astype(out_dtype, copy=False)).view(
+            real_dtype
+        )
+        if b_real.dtype != solver_dtype:
+            b_real = b_real.astype(solver_dtype, copy=False)
+        x_real = solver.solve(b_real)
+        if x_real.ndim == 1:
+            x_real = x_real[:, None]
+        x_real = xp.ascontiguousarray(x_real, dtype=real_dtype)
+        x = x_real.view(_complex_dtype_for_real(real_dtype))
+        return x[:, 0] if is_1d else x
+
+    b_cast = b_arr.astype(solver_dtype, copy=False)
+    return solver.solve(b_cast)
+
+
+class WoodburySolver:
+    """Solves :math:`(A_0 + U C V) x = b` via the Woodbury matrix identity.
+
+    Wraps an underlying :class:`~qttools.wave_function_solver.solver.WFSolver`
+    for the bare matrix :math:`A_0` and applies a rank-:math:`r`
+    :class:`LowRankUpdate` :math:`\\Delta A = U C V`:
+
+    .. math::
+
+        (A_0 + U C V)^{-1} b = A_0^{-1} b - W K^{-1} (V A_0^{-1} b),
+        \\quad W = A_0^{-1} U,
+        \\quad K = C^{-1} + V W.
+
+    Symbolic analysis (:meth:`analyze`) depends only on :math:`A_0` and is
+    reused across factorizations even when the rank or sparsity of the
+    low-rank update changes.
+
+    Parameters
+    ----------
+    base_solver : WFSolver
+        Direct solver instance for the unperturbed matrix :math:`A_0`.
+    rhs_chunk_size : int, optional
+        Maximum number of columns of ``U`` solved simultaneously when
+        forming :math:`W = A_0^{-1} U`. Useful to bound temporary solver
+        workspace when the update rank is large. ``None`` solves all
+        columns in one call.
+
+    """
+
+    def __init__(
+        self,
+        base_solver: WFSolver,
+        *,
+        rhs_chunk_size: int | None = None,
+    ) -> None:
+        if not isinstance(base_solver, WFSolver):
+            raise TypeError(
+                f"base_solver must be a WFSolver instance, got {type(base_solver).__name__}."
+            )
+        if rhs_chunk_size is not None and rhs_chunk_size < 1:
+            raise ValueError("rhs_chunk_size must be at least 1 or None.")
+
+        self.base_solver: WFSolver = base_solver
+        self.rhs_chunk_size: int | None = rhs_chunk_size
+
+        self._update: LowRankUpdate | None = None
+        self._w: NDArray | None = None
+        self._k_lu: tuple[NDArray, NDArray] | None = None
+        self._k_dtype: xp.dtype | None = None
+        self._output_rows: slice | NDArray | None = None
+
+    @property
+    def preferred_format(self) -> str:
+        """Preferred sparse format of the wrapped base solver."""
+        return self.base_solver.preferred_format
+
+    @property
+    def matrix_dtype(self) -> xp.dtype:
+        """Matrix data type of the wrapped base solver."""
+        return self.base_solver.matrix_dtype
+
+    @property
+    def matrix_property(self) -> str:
+        """Matrix symmetry/definiteness property of the wrapped base solver."""
+        return self.base_solver.matrix_property
+
+    @property
+    def matrix_view(self) -> str:
+        """Sparsity view (``'full'``, ``'upper'``, ``'lower'``) of the base solver."""
+        return self.base_solver.matrix_view
+
+    @property
+    def is_analyzed(self) -> bool:
+        """Whether symbolic analysis has been completed on ``base_solver``."""
+        return self.base_solver.is_analyzed
+
+    @property
+    def is_factorized(self) -> bool:
+        """Whether numerical factorization has been completed."""
+        return self.base_solver.is_factorized
+
+    @property
+    def rank(self) -> int:
+        """Rank of the currently active low-rank update (0 if none)."""
+        return 0 if self._update is None else self._update.rank
+
+    def _clear_woodbury_state(self) -> None:
+        self._update = None
+        self._w = None
+        self._k_lu = None
+        self._k_dtype = None
+        self._output_rows = None
+
+    @profiler.profile(label="WoodburySolver: analyze", level="debug")
+    def analyze(self, a0: sparse.spmatrix) -> None:
+        """Runs symbolic analysis on the bare matrix ``a0``."""
+        self._clear_woodbury_state()
+        self.base_solver.analyze(a0)
+
+    def _solve_u(self, u_dense: NDArray) -> NDArray:
+        """Computes ``W = A_0^{-1} U`` with optional column chunking."""
+        n, r = u_dense.shape
+        if self.rhs_chunk_size is None or r <= self.rhs_chunk_size:
+            w = real_aware_solve(self.base_solver, u_dense)
+            return w[:, None] if w.ndim == 1 else w
+
+        w_dtype = xp.result_type(self.base_solver.matrix_dtype, u_dense.dtype)
+        w = xp.empty((n, r), dtype=w_dtype)
+        step = self.rhs_chunk_size
+        for j0 in range(0, r, step):
+            j1 = min(j0 + step, r)
+            w_chunk = real_aware_solve(self.base_solver, u_dense[:, j0:j1])
+            if w_chunk.ndim == 1:
+                w_chunk = w_chunk[:, None]
+            w[:, j0:j1] = w_chunk
+        return w
+
+    @profiler.profile(label="WoodburySolver: factorize", level="debug")
+    def factorize(
+        self,
+        a0: sparse.spmatrix,
+        update: LowRankUpdate | None = None,
+        *,
+        output_rows: slice | NDArray | None = None,
+    ) -> None:
+        """Factorizes ``a0`` and precomputes the Woodbury capacitance factors.
+
+        Parameters
+        ----------
+        a0 : sparse.spmatrix
+            Bare system matrix of shape ``(n, n)`` matching
+            ``base_solver.matrix_dtype``.
+        update : LowRankUpdate, optional
+            Square low-rank perturbation of shape ``(n, n)``. If ``None``
+            or rank 0, no Woodbury correction is stored.
+        output_rows : slice or NDArray, optional
+            Optional subset of rows to return from :meth:`solve` (for
+            example ``slice(0, n_core)`` in Restricted Additive Schwarz).
+            When provided, ``W`` is sliced to ``W[output_rows, :]``
+            immediately after forming :math:`K = C^{-1} + V W`, reducing
+            memory and solve FLOPs.
+
+        """
+        self._clear_woodbury_state()
+        self.base_solver.factorize(a0)
+        self._output_rows = output_rows
+
+        if update is None or update.rank == 0:
+            return
+
+        if update.shape != a0.shape:
+            raise ValueError(
+                f"update shape {update.shape} does not match a0 shape {a0.shape}."
+            )
+
+        u_dense = update.u_as_dense()
+        w = self._solve_u(u_dense)
+        del u_dense
+
+        # Form capacitance matrix K = C^{-1} + V @ W.
+        vw = update.v @ w
+        c_inv = update.get_c_inv()
+        k_dtype = xp.result_type(
+            vw.dtype,
+            c_inv.dtype if c_inv is not None else xp.float64,
+        )
+        k_mat = xp.array(vw, dtype=k_dtype, copy=True)
+        r = update.rank
+        if c_inv is None:
+            diag_idx = xp.arange(r)
+            k_mat[diag_idx, diag_idx] += 1.0
+        elif c_inv.ndim == 1:
+            diag_idx = xp.arange(r)
+            k_mat[diag_idx, diag_idx] += c_inv.astype(k_dtype, copy=False)
+        else:
+            k_mat += c_inv.astype(k_dtype, copy=False)
+
+        self._k_lu = dense_linalg.lu_factor(k_mat)
+        self._k_dtype = k_dtype
+        self._w = w[output_rows, :] if output_rows is not None else w
+        self._update = update
+
+    @profiler.profile(label="WoodburySolver: solve", level="debug")
+    def solve(self, b: NDArray) -> NDArray:
+        """Solves :math:`(A_0 + U C V) x = b` (optionally sliced to ``output_rows``)."""
+        if not self.is_factorized:
+            raise RuntimeError(
+                "WoodburySolver must be factorized before solving. "
+                "Call analyze(a0) and factorize(a0, update) first."
+            )
+
+        y = real_aware_solve(self.base_solver, b)
+        if self._update is None:
+            return y[self._output_rows] if self._output_rows is not None else y
+
+        assert self._w is not None
+        assert self._k_lu is not None
+        assert self._k_dtype is not None
+
+        is_1d = y.ndim == 1
+        y_2d = y[:, None] if is_1d else y
+        vy = self._update.v @ y_2d
+        solve_dtype = xp.result_type(self._k_dtype, vy.dtype)
+        # lu_solve requires matching dtype with the LU factors on CuPy.
+        if solve_dtype == self._k_dtype:
+            t = dense_linalg.lu_solve(self._k_lu, vy.astype(self._k_dtype, copy=False))
+        else:
+            # Base LU is real and vy is complex: solve real and imag parts separately.
+            vy_c = vy.astype(solve_dtype, copy=False)
+            t_r = dense_linalg.lu_solve(
+                self._k_lu, vy_c.real.astype(self._k_dtype, copy=False)
+            )
+            t_i = dense_linalg.lu_solve(
+                self._k_lu, vy_c.imag.astype(self._k_dtype, copy=False)
+            )
+            t = (t_r + 1j * t_i).astype(solve_dtype, copy=False)
+
+        y_out = y_2d[self._output_rows, :] if self._output_rows is not None else y_2d
+        wt = _real_aware_dense_matmul(self._w, t)
+        out = y_out - wt
+        return out[:, 0] if is_1d else out
+
+    def reset(self) -> None:
+        """Resets Woodbury state and the wrapped base solver."""
+        self._clear_woodbury_state()
+        self.base_solver.reset()
+
+    def close(self) -> None:
+        """Releases Woodbury state and closes the wrapped base solver."""
+        self._clear_woodbury_state()
+        self.base_solver.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()

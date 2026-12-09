@@ -206,10 +206,18 @@ class CoarsePreconditioner(LinearOperator):
         return self._coarse_matrix
 
     def _project_coarse_matrix(
-        self, a: sparse.spmatrix | DCSX
+        self, a: sparse.spmatrix | DCSX | LinearOperator
     ) -> tuple[sparse.csc_matrix, sparse.spmatrix | None]:
         """Projects ``A_c = R A P`` and formats it for the coarse direct solver."""
-        a_csr = _to_local_csr(a, (self.shape[0], self._n_global), dtype=self._dtype)
+        expected_shape = (self.shape[0], self._n_global)
+        if isinstance(a, LinearOperator):
+            if a.shape != expected_shape:
+                raise ValueError(
+                    f"Expected local operator of shape {expected_shape}, got {a.shape}."
+                )
+            a_op: sparse.spmatrix | LinearOperator = a
+        else:
+            a_op = _to_local_csr(a, expected_shape, dtype=self._dtype)
 
         if self._n_coarse == 0:
             return sparse.csc_matrix((0, 0), dtype=self._dtype), None
@@ -227,7 +235,9 @@ class CoarsePreconditioner(LinearOperator):
                         p_chunk = _all_gather_rows(
                             p_chunk, self.comm, self._uniform_rows, self._gather_mask
                         )
-                    ap_local[:, j0:j1] = a_csr @ p_chunk
+                    ap_local[:, j0:j1] = (a_op @ p_chunk).astype(
+                        self._dtype, copy=False
+                    )
                 self._restriction = sparse.csr_matrix(ap_local.conj().T)
                 a_c_dense = ap_local.conj().T @ ap_local
                 if self._is_distributed:
@@ -246,7 +256,7 @@ class CoarsePreconditioner(LinearOperator):
                         p_chunk = _all_gather_rows(
                             p_chunk, self.comm, self._uniform_rows, self._gather_mask
                         )
-                    ap_chunk = a_csr @ p_chunk
+                    ap_chunk = (a_op @ p_chunk).astype(self._dtype, copy=False)
                     a_c_dense[:, j0:j1] = self._restriction @ ap_chunk
                 if self._is_distributed:
                     a_c_dense = _all_reduce_sum(a_c_dense, self.comm)
@@ -262,7 +272,7 @@ class CoarsePreconditioner(LinearOperator):
         return a_c, a_c_solver
 
     @profiler.profile(label="CoarsePreconditioner: analyze", level="default")
-    def analyze(self, a: sparse.spmatrix | DCSX) -> None:
+    def analyze(self, a: sparse.spmatrix | DCSX | LinearOperator) -> None:
         """Projects :math:`A_c = R A P` and runs symbolic analysis on the coarse solver.
 
         Caches the coarse sparsity template (keeping ``indptr`` and
@@ -288,7 +298,7 @@ class CoarsePreconditioner(LinearOperator):
         self._is_factorized = False
 
     @profiler.profile(label="CoarsePreconditioner: factorize", level="default")
-    def factorize(self, a: sparse.spmatrix | DCSX) -> None:
+    def factorize(self, a: sparse.spmatrix | DCSX | LinearOperator) -> None:
         """Projects :math:`A_c = R A P`, updates values, and runs numerical factorization.
 
         Requires :meth:`analyze` to have been called first on a fine
@@ -326,7 +336,7 @@ class CoarsePreconditioner(LinearOperator):
         self._is_factorized = True
 
     @profiler.profile(label="CoarsePreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
+    def preprocess(self, a: sparse.spmatrix | DCSX | LinearOperator) -> None:
         """Projects :math:`A_c = R A P`, analyzes if needed, and factorizes.
 
         Convenience method combining :meth:`analyze` and :meth:`factorize`

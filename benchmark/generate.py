@@ -11,7 +11,8 @@ from typing import Any
 
 import numpy as np
 
-from qttools import NDArray
+from qtmg.woodbury import LowRankBlock, LowRankOperator, LowRankUpdate
+from qttools import NDArray, xp
 from qttools.comm import comm
 from qttools.comm.comm import _SubCommunicator
 from qttools.datastructures.dcsx import DCSX
@@ -81,11 +82,14 @@ class BenchmarkSystem:
         config: QuatrexConfig,
         device: QTBMDevice,
         qtbm: QTBM,
+        *,
+        woodbury_obc: bool = False,
     ) -> None:
         self.name = name
         self.config = config
         self.device = device
         self.qtbm = qtbm
+        self._woodbury_obc = bool(woodbury_obc)
         self.transport_direction = "abc".index(config.device.transport_direction)
         self.lattice_vectors = expand_lattice(device, config)
         self.periodic = read_periodicity(config)
@@ -96,6 +100,7 @@ class BenchmarkSystem:
         device_or_config: Path,
         *,
         low_rank_obc: bool | None = None,
+        woodbury_obc: bool = False,
         block_comm_size: int | None = None,
     ) -> "BenchmarkSystem":
         """Loads a device and initializes ``QTBM`` for benchmarking.
@@ -139,6 +144,17 @@ class BenchmarkSystem:
         if low_rank_obc is not None:
             config.qtbm.low_rank_obc = bool(low_rank_obc)
 
+        if woodbury_obc and config.qtbm.low_rank_obc:
+            raise ValueError(
+                "woodbury_obc=True is only applicable for full-OBC systems "
+                "(low_rank_obc=False)."
+            )
+
+        if woodbury_obc:
+            # Skip allocating the dense complex system_matrix in QTBM; the
+            # full-OBC operator is formed as LowRankOperator(bare, obc_update).
+            config.qtbm.low_rank_obc = True
+
         # Disable all QTBM observable allocations and outputs.
         config.outputs.transmission = False
         config.outputs.contact_current = False
@@ -150,7 +166,13 @@ class BenchmarkSystem:
         device = create_device(config)
         qtbm = QTBM(config, device, init_solver=False)
 
-        return cls(name=name, config=config, device=device, qtbm=qtbm)
+        return cls(
+            name=name,
+            config=config,
+            device=device,
+            qtbm=qtbm,
+            woodbury_obc=woodbury_obc,
+        )
 
     @property
     def comm(self) -> _SubCommunicator:
@@ -158,13 +180,25 @@ class BenchmarkSystem:
         return comm.block
 
     @property
+    def woodbury_obc(self) -> bool:
+        """Whether full-OBC is represented via ``LowRankOperator`` / Woodbury."""
+        return self._woodbury_obc
+
+    @property
     def low_rank_obc(self) -> bool:
-        """Whether low-rank OBC mode is active."""
-        return bool(self.qtbm.low_rank_obc)
+        """Whether QTBM's reduced (bare-matrix) low-rank OBC mode is active."""
+        return False if self._woodbury_obc else bool(self.qtbm.low_rank_obc)
+
+    @property
+    def bare_system_matrix_is_real(self) -> bool:
+        """Whether the bare system matrix (without OBC) uses ``float64``."""
+        return bool(self.qtbm.bare_system_matrix.dtype == xp.float64)
 
     @property
     def system_matrix_is_real(self) -> bool:
         """Whether the assembled system matrix uses ``float64``."""
+        if self._woodbury_obc:
+            return False
         return bool(self.qtbm.system_matrix_is_real)
 
     @property
@@ -233,6 +267,86 @@ class BenchmarkSystem:
             self.qtbm.bare_system_matrix.free_data()
             free_mempool()
 
+    def _bcast_complex(self, arr: NDArray | None, root: int, ndim: int) -> NDArray:
+        """Broadcasts a complex128 array from ``root`` across ``self.comm`` (NCCL-safe)."""
+        if self.comm.size == 1:
+            assert arr is not None
+            return xp.ascontiguousarray(arr, dtype=xp.complex128)
+        shape_buf = np.empty((ndim,), dtype=np.int64)
+        if self.comm.rank == root:
+            assert arr is not None
+            shape_buf[:] = arr.shape
+        self.comm.bcast(shape_buf, root=root, backend="device_mpi")
+        out = xp.empty(tuple(int(s) for s in shape_buf), dtype=xp.complex128)
+        if self.comm.rank == root:
+            assert arr is not None
+            out[:] = arr
+        self.comm.bcast(out.view(xp.float64), root=root)
+        return out
+
+    def _assemble_woodbury_obc(
+        self,
+        obc_results: dict,
+        energy_ind: int = 0,
+    ) -> tuple[LowRankUpdate | None, NDArray | None]:
+        """Builds global OBC ``LowRankUpdate`` and injection-only complex RHS."""
+        num_injected, num_reflected = self.qtbm._get_obc_result_info(
+            obc_results, energy_ind
+        )
+        total_num_injected = int(num_injected.sum())
+        if total_num_injected == 0:
+            return None, None
+
+        n_local = self.local_rows[1] - self.local_rows[0]
+        rhs = xp.zeros((n_local, total_num_injected), dtype=xp.complex128, order="F")
+        offsets_injected = np.hstack((0, np.cumsum(num_injected)))
+
+        blocks: list[LowRankBlock] = []
+        for i, contact in enumerate(self.device.contacts):
+            if contact in obc_results:
+                obc_result = obc_results[contact]
+                local_injection = obc_result.injection[energy_ind][
+                    contact.local_contact_positions, :
+                ]
+                rhs[
+                    contact.local_orbital_indices,
+                    offsets_injected[i] : offsets_injected[i + 1],
+                ] = local_injection
+
+            if int(num_reflected[i]) == 0:
+                continue
+
+            is_root = self.comm.rank == contact.root_rank
+            u_src = obc_results[contact].reflection[energy_ind] if is_root else None
+            v_src = (
+                obc_results[contact].phi_inv_reflected[energy_ind] if is_root else None
+            )
+            eig_src = (
+                obc_results[contact].eig_reflected[energy_ind] if is_root else None
+            )
+
+            u_c = self._bcast_complex(u_src, contact.root_rank, ndim=2)
+            v_c = self._bcast_complex(v_src, contact.root_rank, ndim=2)
+            eig_c = self._bcast_complex(eig_src, contact.root_rank, ndim=1)
+
+            orb_idx = xp.asarray(contact.orbital_indices, dtype=xp.int64)
+            blocks.append(
+                LowRankBlock(
+                    row_indices=orb_idx,
+                    col_indices=orb_idx,
+                    u=u_c,
+                    v=v_c,
+                    c_inv=-eig_c,
+                )
+            )
+
+        obc_update = LowRankUpdate.from_blocks(
+            blocks,
+            shape=(self.n_orbitals, self.n_orbitals),
+            dtype=xp.complex128,
+        )
+        return obc_update, rhs
+
     @contextmanager
     def assemble_energy(
         self,
@@ -240,7 +354,7 @@ class BenchmarkSystem:
         kpoint: tuple[float, float, float] = (0.0, 0.0, 0.0),
         *,
         expand_low_rank: bool = True,
-    ) -> Iterator[tuple[DCSX | None, NDArray | None]]:
+    ) -> Iterator[tuple[DCSX | LowRankOperator | None, NDArray | None]]:
         """Assembles the row-block system matrix and local RHS on the fly.
 
         Uses ``QTBM`` directly to compute the bare system matrix, contact
@@ -275,6 +389,27 @@ class BenchmarkSystem:
                 )
                 if obc_result is not None:
                     obc_results[contact] = obc_result
+
+            if self._woodbury_obc:
+                obc_update, rhs = self._assemble_woodbury_obc(obc_results, energy_ind=0)
+                if obc_update is None or rhs is None:
+                    if comm.rank == 0:
+                        warnings.warn(
+                            f"Skipping energy {energy} eV since no modes are injected "
+                            f"from the contacts."
+                        )
+                    yield None, None
+                    return
+                self.qtbm.bare_system_matrix.free_data()
+                local_rows = self.local_rows if self.comm.size > 1 else None
+                a_op = LowRankOperator(
+                    bare_expanded,
+                    obc_update,
+                    local_rows=local_rows,
+                    dtype=xp.complex128,
+                )
+                yield a_op, rhs
+                return
 
             rhs = self.qtbm._assemble_rhs(obc_results, energy_ind=0)
 

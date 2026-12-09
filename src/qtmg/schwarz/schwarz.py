@@ -7,6 +7,8 @@ from typing import Self
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qtmg.redistribution.redistribution import DomainRedistributor, _to_local_csr
+from qtmg.woodbury.low_rank import LowRankOperator, LowRankUpdate
+from qtmg.woodbury.solver import WoodburySolver
 from qttools import NDArray, sparse, xp
 from qttools.comm.comm import _SubCommunicator
 from qttools.datastructures.dcsx import DCSX
@@ -68,6 +70,16 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         with other distributed components or using custom
         ``row_offsets`` / ``domain_owner``. Mutually exclusive with
         ``comm``.
+    woodbury_cap : bool, optional
+        If ``True``, treats the overlap CAP potential as a low-rank
+        diagonal update via :class:`~qtmg.woodbury.solver.WoodburySolver`
+        instead of adding it directly to the subdomain sparse matrices.
+        This allows the subdomain direct solver to factorize a real
+        symmetric or Hermitian bare matrix. Default is ``False``.
+    woodbury_rhs_chunk_size : int, optional
+        Optional column chunk size when computing :math:`W = A_0^{-1} U`
+        inside :class:`~qtmg.woodbury.solver.WoodburySolver`. Default is
+        ``None`` (solve all columns at once).
 
     """
 
@@ -80,6 +92,8 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         dtype=xp.complex128,
         comm: _SubCommunicator | None = None,
         redistributor: DomainRedistributor | None = None,
+        woodbury_cap: bool = False,
+        woodbury_rhs_chunk_size: int | None = None,
     ) -> None:
         if not callable(solver_factory):
             raise TypeError(
@@ -122,14 +136,33 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self.overlapping = overlapping
         self.cap_strength = float(cap_strength)
         self.mode = mode
+        self.woodbury_cap = bool(woodbury_cap)
 
         self._cap_ramps = [
             (d / reach) ** 2 if reach > 0 else xp.zeros_like(d)
             for d in self.local_overlapping.distances
         ]
 
+        self._cap_updates: list[LowRankUpdate | None] = []
+        for k, ramp in enumerate(self._cap_ramps):
+            n_k = int(self.local_overlapping.indices[k].size)
+            if self.woodbury_cap and self.cap_strength != 0.0 and n_k > 0:
+                ov_idx = xp.flatnonzero(ramp > 0)
+                if ov_idx.size > 0:
+                    cap_vals = (1j * self.cap_strength * ramp[ov_idx]).astype(
+                        self.dtype, copy=False
+                    )
+                    self._cap_updates.append(
+                        LowRankUpdate.from_diagonal(ov_idx, cap_vals, n_k)
+                    )
+                else:
+                    self._cap_updates.append(None)
+            else:
+                self._cap_updates.append(None)
+
         self._solvers = [
-            solver_factory() for _ in range(self.local_overlapping.n_domains)
+            WoodburySolver(solver_factory(), rhs_chunk_size=woodbury_rhs_chunk_size)
+            for _ in range(self.local_overlapping.n_domains)
         ]
         self._submatrices: list | None = None
         self._is_analyzed: bool = False
@@ -145,16 +178,53 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         """Whether numerical factorization has been completed for all subdomains."""
         return self._is_factorized
 
+    @staticmethod
+    def _unwrap_matrix(
+        a: sparse.spmatrix | DCSX | LowRankOperator,
+    ) -> tuple[sparse.spmatrix | DCSX, LowRankUpdate | None]:
+        """Unwraps a ``LowRankOperator`` into its base matrix and global update."""
+        if isinstance(a, LowRankOperator):
+            return a.base, a.update
+        return a, None
+
+    def _subdomain_update(
+        self,
+        k: int,
+        global_update: LowRankUpdate | None,
+    ) -> LowRankUpdate | None:
+        """Builds the combined low-rank update (OBC + CAP) for local subdomain ``k``."""
+        parts: list[LowRankUpdate] = []
+        if global_update is not None and global_update.rank > 0:
+            global_dom_id = (
+                self.redistributor.local_domain_ids[k]
+                if self.redistributor is not None
+                else k
+            )
+            global_idx = self.overlapping.indices[global_dom_id]
+            obc_k = global_update.restrict(global_idx)
+            if obc_k.rank > 0:
+                parts.append(obc_k)
+
+        cap_k = self._cap_updates[k]
+        if cap_k is not None and cap_k.rank > 0:
+            parts.append(cap_k)
+
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        return LowRankUpdate.combine(*parts)
+
     def _extract_submatrices(
         self, a: sparse.spmatrix | DCSX
     ) -> list[sparse.spmatrix | None]:
-        """Redistributes ``a``, extracts subdomain matrices, and adds CAP."""
+        """Redistributes ``a``, extracts subdomain matrices, and optionally adds CAP."""
         if self.redistributor is not None:
             a_csr = self.redistributor.redistribute_matrix(
-                a, filter_cols=True, dtype=self.dtype
+                a, filter_cols=True, dtype=None
             )
         else:
-            a_csr = _to_local_csr(a, self.shape, dtype=self.dtype)
+            a_csr = _to_local_csr(a, self.shape, dtype=None)
 
         submatrices: list[sparse.spmatrix | None] = []
         for k, idx in enumerate(self.local_overlapping.indices):
@@ -162,18 +232,32 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 submatrices.append(None)
                 continue
 
-            fmt = self._solvers[k].preferred_format
+            solver = self._solvers[k]
+            fmt = solver.preferred_format
+            solver_dtype = solver.matrix_dtype
             a_rows = a_csr[idx, :]
-            a_k = a_rows[:, idx].astype(self.dtype, copy=False).asformat(fmt)
+            a_k = a_rows[:, idx].astype(solver_dtype, copy=False).asformat(fmt)
             del a_rows
-            if self.cap_strength != 0.0:
+            if self.cap_strength != 0.0 and not self.woodbury_cap:
+                if not xp.issubdtype(solver_dtype, xp.complexfloating):
+                    raise ValueError(
+                        "Direct (non-Woodbury) CAP requires a complex solver "
+                        f"matrix_dtype, got {solver_dtype}. Pass woodbury_cap=True "
+                        "or use a complex solver."
+                    )
                 cap = sparse.diags(
                     1j * self.cap_strength * self._cap_ramps[k],
                     format=fmt,
-                    dtype=self.dtype,
+                    dtype=solver_dtype,
                 )
                 a_k = (a_k + cap).asformat(fmt)
                 del cap
+
+            view = solver.matrix_view
+            if view == "upper":
+                a_k = sparse.triu(a_k, format=fmt)
+            elif view == "lower":
+                a_k = sparse.tril(a_k, format=fmt)
 
             a_k.sort_indices()
             if fmt == "csr":
@@ -186,7 +270,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         return submatrices
 
     @profiler.profile(label="SchwarzPreconditioner: analyze", level="default")
-    def analyze(self, a: sparse.spmatrix | DCSX) -> None:
+    def analyze(self, a: sparse.spmatrix | DCSX | LowRankOperator) -> None:
         """Extracts subdomain sparsity patterns and runs symbolic analysis.
 
         Calling ``analyze`` caches the subdomain sparsity templates (keeping
@@ -196,14 +280,17 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         Parameters
         ----------
-        a : sparse.spmatrix or DCSX
+        a : sparse.spmatrix, DCSX, or LowRankOperator
             System matrix. In serial mode, the full matrix of shape
             ``(n_orbitals, n_orbitals)``. In distributed mode, the local
             row-block slice of shape ``(n_local_rows, n_orbitals)``. If
             ``DCSX``, it must be full (``symmetry=None``) and allocated.
+            If ``LowRankOperator``, symbolic analysis is performed on
+            ``a.base``.
 
         """
-        submatrices = self._extract_submatrices(a)
+        a_base, _ = self._unwrap_matrix(a)
+        submatrices = self._extract_submatrices(a_base)
         for k, a_k in enumerate(submatrices):
             if a_k is None:
                 continue
@@ -214,7 +301,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self._is_factorized = False
 
     @profiler.profile(label="SchwarzPreconditioner: factorize", level="default")
-    def factorize(self, a: sparse.spmatrix | DCSX) -> None:
+    def factorize(self, a: sparse.spmatrix | DCSX | LowRankOperator) -> None:
         """Updates subdomain numerical values and runs numerical factorization.
 
         Requires :meth:`analyze` to have been called first on a matrix with
@@ -224,7 +311,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         Parameters
         ----------
-        a : sparse.spmatrix or DCSX
+        a : sparse.spmatrix, DCSX, or LowRankOperator
             System matrix with the same sparsity pattern as in
             :meth:`analyze`.
 
@@ -235,7 +322,8 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 "Call analyze(a) first."
             )
 
-        new_submatrices = self._extract_submatrices(a)
+        a_base, global_update = self._unwrap_matrix(a)
+        new_submatrices = self._extract_submatrices(a_base)
 
         for k, a_k in enumerate(new_submatrices):
             if a_k is None:
@@ -252,12 +340,18 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 continue
             cached = self._submatrices[k]
             cached.data = a_k.data
-            self._solvers[k].factorize(cached)
+            update_k = self._subdomain_update(k, global_update)
+            output_rows = (
+                slice(0, self.local_overlapping.n_core(k))
+                if self.mode == "ras"
+                else None
+            )
+            self._solvers[k].factorize(cached, update=update_k, output_rows=output_rows)
 
         self._is_factorized = True
 
     @profiler.profile(label="SchwarzPreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
+    def preprocess(self, a: sparse.spmatrix | DCSX | LowRankOperator) -> None:
         """Extracts subdomain matrices, analyzes if needed, and factorizes.
 
         Convenience method combining :meth:`analyze` and :meth:`factorize`
@@ -267,14 +361,15 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         Parameters
         ----------
-        a : sparse.spmatrix or DCSX
+        a : sparse.spmatrix, DCSX, or LowRankOperator
             System matrix. In serial mode, the full matrix of shape
             ``(n_orbitals, n_orbitals)``. In distributed mode, the local
             row-block slice of shape ``(n_local_rows, n_orbitals)``. If
             ``DCSX``, it must be full (``symmetry=None``) and allocated.
 
         """
-        new_submatrices = self._extract_submatrices(a)
+        a_base, global_update = self._unwrap_matrix(a)
+        new_submatrices = self._extract_submatrices(a_base)
         if self._submatrices is None:
             self._submatrices = [None] * len(new_submatrices)
 
@@ -283,6 +378,12 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 self._submatrices[k] = None
                 continue
 
+            update_k = self._subdomain_update(k, global_update)
+            output_rows = (
+                slice(0, self.local_overlapping.n_core(k))
+                if self.mode == "ras"
+                else None
+            )
             cached = self._submatrices[k]
             if (
                 self._is_analyzed
@@ -290,10 +391,14 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 and _same_sparsity_pattern(cached, a_k)
             ):
                 cached.data = a_k.data
-                self._solvers[k].factorize(cached)
+                self._solvers[k].factorize(
+                    cached, update=update_k, output_rows=output_rows
+                )
             else:
                 self._solvers[k].analyze(a_k)
-                self._solvers[k].factorize(a_k)
+                self._solvers[k].factorize(
+                    a_k, update=update_k, output_rows=output_rows
+                )
                 self._submatrices[k] = a_k
 
         self._is_analyzed = True
@@ -331,7 +436,7 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             if self.mode == "ras":
                 n_core = self.local_overlapping.n_core(k)
                 if n_core > 0:
-                    y_work[idx[:n_core]] = z_k[:n_core]
+                    y_work[idx[:n_core]] = z_k
             else:
                 y_work[idx] += self.local_overlapping.weights[k][:, None] * z_k
 

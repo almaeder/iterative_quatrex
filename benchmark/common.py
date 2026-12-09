@@ -204,6 +204,8 @@ class BenchmarkRow:
     t_factorize: float
     t_pre: float
     t_solve: float
+    woodbury_obc: bool = False
+    woodbury_cap: bool = False
 
 
 CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
@@ -245,6 +247,8 @@ class TwoLevelBenchmarkRow:
     t_factorize: float
     t_pre: float
     t_solve: float
+    woodbury_obc: bool = False
+    woodbury_cap: bool = False
 
 
 TWO_LEVEL_CSV_FIELDNAMES = [f.name for f in fields(TwoLevelBenchmarkRow)]

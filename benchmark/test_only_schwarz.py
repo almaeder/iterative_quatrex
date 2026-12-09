@@ -18,7 +18,6 @@ from common import (
     BenchmarkRow,
     append_result_csv,
     build_verified_partition,
-    default_solver_factory,
     max_time_across_ranks,
     prepare_rhs_for_precond,
     print_memory_usage,
@@ -35,6 +34,7 @@ from qttools import xp
 from qttools.comm import comm
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool
+from qttools.wave_function_solver import SuperLU, cuDSS
 from qttools.wave_function_solver.solver import WFSolver
 
 
@@ -53,6 +53,9 @@ def run_benchmark(
     chunk_sizes: Sequence[int | None],
     *,
     low_rank_obc: bool | None = None,
+    woodbury_obc: bool = False,
+    woodbury_cap: bool = False,
+    woodbury_rhs_chunk_size: int | None = None,
     solver_factory: Callable[[], WFSolver] | None = None,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
@@ -138,9 +141,17 @@ def run_benchmark(
             print(f"Skipping missing device config: {config_path}", flush=True)
         return None
 
-    print("low_rank_obc ", low_rank_obc, flush=True)
+    print(
+        f"low_rank_obc={low_rank_obc}, woodbury_obc={woodbury_obc}, "
+        f"woodbury_cap={woodbury_cap}",
+        flush=True,
+    )
 
-    system = BenchmarkSystem.from_config(device_dir, low_rank_obc=low_rank_obc)
+    system = BenchmarkSystem.from_config(
+        device_dir,
+        low_rank_obc=low_rank_obc,
+        woodbury_obc=woodbury_obc,
+    )
     subcomm = system.comm
     backend = xp.__name__
 
@@ -149,7 +160,14 @@ def run_benchmark(
         device_out_dir.mkdir(parents=True, exist_ok=True)
     sync_and_barrier(subcomm)
 
-    obc_tag = "lowrank" if system.low_rank_obc else "fullobc"
+    if system.low_rank_obc:
+        obc_tag = "lowrank"
+    elif system.woodbury_obc:
+        obc_tag = "woodburyobc"
+    else:
+        obc_tag = "fullobc"
+    if woodbury_cap:
+        obc_tag += "_wcap"
     if csv_path is None:
         csv_path = (
             device_out_dir
@@ -162,10 +180,6 @@ def run_benchmark(
     profiler.set_parameters(
         print_path=device_out_dir
         / f"only_schwarz_benchmark_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.out",
-    )
-
-    wf_solver_factory = (
-        default_solver_factory() if solver_factory is None else solver_factory
     )
 
     # Build and verify all (overlap, domain_size) partitions and redistributors once.
@@ -200,16 +214,63 @@ def run_benchmark(
     ) in partition_configs:
         for cap_strength in cap_strengths:
             cap_val = float(cap_strength)
-            precond_is_complex = (cap_val != 0.0) or (not system.system_matrix_is_real)
+            base_is_real = (
+                system.system_matrix_is_real
+                if system.low_rank_obc
+                else (
+                    system.bare_system_matrix_is_real if system.woodbury_obc else False
+                )
+            )
+            precond_is_complex = (
+                (cap_val != 0.0) or (not base_is_real) or system.woodbury_obc
+            )
             precond_dtype = xp.complex128 if precond_is_complex else xp.float64
+
+            bare_subdomain = (system.low_rank_obc or system.woodbury_obc) and (
+                cap_val == 0.0 or woodbury_cap
+            )
+            solver_is_complex = (not base_is_real) or (
+                cap_val != 0.0 and not woodbury_cap
+            )
+            solver_dtype = xp.complex128 if solver_is_complex else xp.float64
+
+            if solver_factory is not None:
+                subdomain_solver_factory = solver_factory
+            elif xp.__name__ == "cupy":
+                if bare_subdomain:
+                    m_prop = (
+                        "symmetric_indefinite"
+                        if base_is_real
+                        else "hermitian_indefinite"
+                    )
+                    m_view = "upper"
+                else:
+                    m_prop = "general"
+                    m_view = "full"
+
+                def subdomain_solver_factory(
+                    _dtype=solver_dtype, _prop=m_prop, _view=m_view
+                ) -> WFSolver:
+                    return cuDSS(
+                        matrix_dtype=_dtype,
+                        matrix_property=_prop,
+                        matrix_view=_view,
+                    )
+
+            else:
+
+                def subdomain_solver_factory(_dtype=solver_dtype) -> WFSolver:
+                    return SuperLU(matrix_dtype=_dtype)
 
             with SchwarzPreconditioner(
                 overlapping,
-                wf_solver_factory,
+                subdomain_solver_factory,
                 cap_strength=cap_val,
                 mode="ras",
                 dtype=precond_dtype,
                 redistributor=redistributor,
+                woodbury_cap=woodbury_cap,
+                woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
             ) as precond:
                 for energy in energy_list:
                     sync_and_barrier(subcomm)
@@ -232,11 +293,13 @@ def run_benchmark(
                         if not warmed_up:
                             with SchwarzPreconditioner(
                                 overlapping,
-                                wf_solver_factory,
+                                subdomain_solver_factory,
                                 cap_strength=cap_val,
                                 mode="ras",
                                 dtype=precond_dtype,
                                 redistributor=redistributor,
+                                woodbury_cap=woodbury_cap,
+                                woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
                             ) as w_precond:
                                 w_precond.analyze(a_mat)
                                 w_precond.factorize(a_mat)
@@ -370,6 +433,8 @@ def run_benchmark(
                                     t_factorize=res.t_factorize,
                                     t_pre=res.t_pre,
                                     t_solve=res.t_solve,
+                                    woodbury_obc=system.woodbury_obc,
+                                    woodbury_cap=woodbury_cap,
                                 )
                                 append_result_csv(csv_path, row)
 
@@ -448,6 +513,29 @@ def _parse_args() -> argparse.Namespace:
         dest="low_rank_obc",
         action="store_false",
         help="Override config.qtbm.low_rank_obc = False.",
+    )
+    parser.add_argument(
+        "--woodbury-obc",
+        action="store_true",
+        help=(
+            "When benchmarking full OBC (--no-low-rank-obc), represent OBC "
+            "as a low-rank update inside GMRES (two-step matmul) and Schwarz "
+            "(Woodbury solver)."
+        ),
+    )
+    parser.add_argument(
+        "--woodbury-cap",
+        action="store_true",
+        help=(
+            "Treat the overlap CAP potential as a low-rank update via Woodbury "
+            "inside SchwarzPreconditioner."
+        ),
+    )
+    parser.add_argument(
+        "--woodbury-rhs-chunk-size",
+        type=int,
+        default=None,
+        help="Optional RHS chunk size when computing W = A_0^{-1} U in WoodburySolver.",
     )
     parser.add_argument(
         "--overlap",
@@ -539,6 +627,9 @@ if __name__ == "__main__":
             cap_strengths=args.cap_strength,
             chunk_sizes=args.chunk_size,
             low_rank_obc=args.low_rank_obc,
+            woodbury_obc=args.woodbury_obc,
+            woodbury_cap=args.woodbury_cap,
+            woodbury_rhs_chunk_size=args.woodbury_rhs_chunk_size,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
             rtol=args.rtol,

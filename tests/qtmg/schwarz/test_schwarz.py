@@ -310,8 +310,8 @@ def test_analyze_once_factorize_multiple_energies():
         xp.testing.assert_allclose(p @ b, ref2 @ b, atol=1e-12)
 
         for k, solver in enumerate(p._solvers):
-            assert solver.analyze_calls == 1
-            assert solver.factorize_calls == 2
+            assert solver.base_solver.analyze_calls == 1
+            assert solver.base_solver.factorize_calls == 2
             assert p._submatrices[k].indptr is indptr_refs[k]
             assert p._submatrices[k].indices is indices_refs[k]
 
@@ -352,8 +352,8 @@ def test_preprocess_reuses_analysis_on_same_sparsity():
         p.preprocess(a2)
         xp.testing.assert_allclose(p @ b, ref2 @ b, atol=1e-12)
         for solver in p._solvers:
-            assert solver.analyze_calls == 1
-            assert solver.factorize_calls == 2
+            assert solver.base_solver.analyze_calls == 1
+            assert solver.base_solver.factorize_calls == 2
 
     ref2.close()
 
@@ -384,3 +384,187 @@ def test_cudss_analyze_once_factorize_multiple():
 
     ref1.close()
     ref2.close()
+
+
+@pytest.mark.parametrize("mode", ["ras", "weighted"])
+@pytest.mark.parametrize("base_dtype", [xp.float64, xp.complex128])
+def test_schwarz_woodbury_cap_matches_direct_cap(mode: str, base_dtype):
+    """SchwarzPreconditioner with woodbury_cap=True matches direct CAP to machine precision."""
+    n = 12
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (3, 1, 1))
+
+    diag = xp.full(n, 3.0, dtype=base_dtype)
+    off = xp.full(n - 1, -1.0, dtype=base_dtype)
+    a0 = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    op = add_overlap(partition, coords, lattice, overlap_hops=2, graph=a0)
+
+    rng = np.random.default_rng(21)
+    b = xp.asarray(rng.standard_normal((n, 3)) + 1j * rng.standard_normal((n, 3)))
+
+    ref = SchwarzPreconditioner(
+        op, SuperLU, cap_strength=1.5, mode=mode, dtype=xp.complex128
+    )
+    ref.preprocess(a0.astype(xp.complex128))
+
+    w_precond = SchwarzPreconditioner(
+        op,
+        lambda: SuperLU(matrix_dtype=base_dtype),
+        cap_strength=1.5,
+        mode=mode,
+        dtype=xp.complex128,
+        woodbury_cap=True,
+    )
+    w_precond.preprocess(a0)
+
+    xp.testing.assert_allclose(w_precond @ b, ref @ b, atol=1e-11)
+    xp.testing.assert_allclose(w_precond @ b[:, 0], ref @ b[:, 0], atol=1e-11)
+
+    ref.close()
+    w_precond.close()
+
+
+@pytest.mark.parametrize("mode", ["ras", "weighted"])
+@pytest.mark.parametrize("woodbury_cap", [False, True])
+def test_schwarz_woodbury_obc_and_cap_matches_full_matrix(
+    mode: str, woodbury_cap: bool
+):
+    """SchwarzPreconditioner on LowRankOperator matches full A_0 + U C V matrix."""
+    from qtmg.basis.coarse_solve import CoarsePreconditioner
+    from qtmg.gmres.gmres import gmres
+    from qtmg.pipelines import two_level_preconditioner
+    from qtmg.woodbury import LowRankBlock, LowRankOperator, LowRankUpdate
+
+    n = 12
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (3, 1, 1))
+
+    diag = xp.full(n, 3.0, dtype=xp.float64)
+    off = xp.full(n - 1, -1.0, dtype=xp.float64)
+    a0 = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    op = add_overlap(partition, coords, lattice, overlap_hops=1, graph=a0)
+
+    rng = np.random.default_rng(31)
+    blocks = []
+    for orb_idx in (np.arange(0, 2), np.arange(n - 2, n)):
+        u = xp.asarray(rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2)))
+        v = xp.asarray(rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2)))
+        eig = xp.asarray([2.0 + 0.5j, 1.8 + 0.7j])
+        blocks.append(
+            LowRankBlock(
+                row_indices=xp.asarray(orb_idx, dtype=xp.int64),
+                col_indices=xp.asarray(orb_idx, dtype=xp.int64),
+                u=u,
+                v=v,
+                c_inv=-eig,
+            )
+        )
+    obc_upd = LowRankUpdate.from_blocks(blocks, shape=(n, n))
+    a_lr = LowRankOperator(a0, obc_upd)
+    a_full = sparse.csr_matrix(a0.toarray().astype(xp.complex128) + obc_upd.to_dense())
+
+    b = xp.asarray(rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)))
+
+    ref = SchwarzPreconditioner(
+        op, SuperLU, cap_strength=0.8, mode=mode, dtype=xp.complex128
+    )
+    ref.preprocess(a_full)
+
+    solver_dtype = xp.float64 if woodbury_cap else xp.complex128
+    w_precond = SchwarzPreconditioner(
+        op,
+        lambda: SuperLU(matrix_dtype=solver_dtype),
+        cap_strength=0.8,
+        mode=mode,
+        dtype=xp.complex128,
+        woodbury_cap=woodbury_cap,
+    )
+    w_precond.preprocess(a_lr)
+
+    xp.testing.assert_allclose(w_precond @ b, ref @ b, atol=1e-11)
+
+    # Also verify CoarsePreconditioner + two_level_preconditioner work with LowRankOperator.
+    p_mat = sparse.csc_matrix(
+        xp.asarray(rng.standard_normal((n, 4)) + 1j * rng.standard_normal((n, 4)))
+    )
+    coarse_ref = CoarsePreconditioner(p_mat, SuperLU, dtype=xp.complex128)
+    coarse_lr = CoarsePreconditioner(p_mat, SuperLU, dtype=xp.complex128)
+    pipe_ref = two_level_preconditioner(ref, coarse_ref, mode="vcycle")
+    pipe_lr = two_level_preconditioner(w_precond, coarse_lr, mode="vcycle")
+    pipe_ref.preprocess(a_full)
+    pipe_lr.preprocess(a_lr)
+    xp.testing.assert_allclose(pipe_lr @ b, pipe_ref @ b, atol=1e-11)
+
+    x_sol, info = gmres(a_lr, b, M=pipe_lr, rtol=1e-10, restart=n, maxiter=2)
+    assert info == 0
+    xp.testing.assert_allclose(a_full @ x_sol, b, atol=1e-9)
+
+    pipe_ref.close()
+    pipe_lr.close()
+
+
+def test_cudss_woodbury_real_ldlt():
+    """cuDSS with symmetric_indefinite + upper view works with Woodbury CAP & OBC."""
+    from qtmg.woodbury import LowRankBlock, LowRankOperator, LowRankUpdate
+    from qttools.wave_function_solver.cudss import cuDSS, cudss_available
+
+    if xp.__name__ != "cupy" or not cudss_available:
+        pytest.skip("cuDSS requires the CuPy backend and nvmath cuDSS bindings.")
+
+    n = 12
+    coords = xp.zeros((n, 3), dtype=float)
+    coords[:, 0] = xp.arange(n, dtype=float)
+    lattice = np.diag([float(n), 1.0, 1.0])
+    partition = partition_orbitals(coords, lattice, (2, 1, 1))
+
+    diag = xp.full(n, 3.0, dtype=xp.float64)
+    off = xp.full(n - 1, -1.0, dtype=xp.float64)
+    a0 = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    op = add_overlap(partition, coords, lattice, overlap_hops=1, graph=a0)
+
+    rng = np.random.default_rng(42)
+    u = xp.asarray(rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2)))
+    v = xp.asarray(rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2)))
+    eig = xp.asarray([2.1 + 0.4j, 1.7 + 0.6j])
+    obc_upd = LowRankUpdate.from_blocks(
+        [
+            LowRankBlock(
+                row_indices=xp.asarray([0, 1], dtype=xp.int64),
+                col_indices=xp.asarray([0, 1], dtype=xp.int64),
+                u=u,
+                v=v,
+                c_inv=-eig,
+            )
+        ],
+        shape=(n, n),
+    )
+    a_lr = LowRankOperator(a0, obc_upd)
+    a_full = sparse.csr_matrix(a0.toarray().astype(xp.complex128) + obc_upd.to_dense())
+    b = xp.asarray(rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)))
+
+    ref = SchwarzPreconditioner(
+        op, SuperLU, cap_strength=0.8, mode="ras", dtype=xp.complex128
+    )
+    ref.preprocess(a_full)
+
+    with SchwarzPreconditioner(
+        op,
+        lambda: cuDSS(
+            matrix_dtype=xp.float64,
+            matrix_property="symmetric_indefinite",
+            matrix_view="upper",
+        ),
+        cap_strength=0.8,
+        mode="ras",
+        dtype=xp.complex128,
+        woodbury_cap=True,
+    ) as w_cudss:
+        w_cudss.analyze(a_lr)
+        w_cudss.factorize(a_lr)
+        xp.testing.assert_allclose(w_cudss @ b, ref @ b, atol=1e-11)
+
+    ref.close()

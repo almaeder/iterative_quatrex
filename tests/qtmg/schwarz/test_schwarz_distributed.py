@@ -619,3 +619,63 @@ def test_distributed_real_matrix_with_complex_cap_schwarz_gmres():
     assert x_dist.dtype == xp.complex128
     xp.testing.assert_allclose(xp.real(x_dist), x_exact[start:end, :], atol=1e-9)
     xp.testing.assert_allclose(xp.imag(x_dist), 0.0, atol=1e-9)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("woodbury_cap", [False, True])
+def test_distributed_woodbury_obc_and_cap_schwarz_gmres(woodbury_cap: bool):
+    """Distributed LowRankOperator + Woodbury Schwarz + BlockGMRES matches exact solve."""
+    from qtmg.woodbury import LowRankBlock, LowRankOperator, LowRankUpdate
+
+    _configure_block_comm(comm.size)
+    a_real, op = _grid_problem(
+        nx=16, ny=2, partitions=(4, 1, 1), hops=1, dtype=xp.float64, seed=29
+    )
+    n = a_real.shape[0]
+    offsets = _row_offsets(n, comm.block.size)
+    start, end = int(offsets[comm.block.rank]), int(offsets[comm.block.rank + 1])
+
+    rng = np.random.default_rng(30)
+    blocks = []
+    for orb_idx in (np.arange(0, 4), np.arange(n - 4, n)):
+        u = xp.asarray(rng.standard_normal((4, 2)) + 1j * rng.standard_normal((4, 2)))
+        v = xp.asarray(rng.standard_normal((2, 4)) + 1j * rng.standard_normal((2, 4)))
+        eig = xp.asarray([2.0 + 0.5j, 1.8 + 0.6j])
+        blocks.append(
+            LowRankBlock(
+                row_indices=xp.asarray(orb_idx, dtype=xp.int64),
+                col_indices=xp.asarray(orb_idx, dtype=xp.int64),
+                u=u,
+                v=v,
+                c_inv=-eig,
+            )
+        )
+    obc_update = LowRankUpdate.from_blocks(blocks, shape=(n, n))
+    a_full_dense = a_real.toarray().astype(xp.complex128) + obc_update.to_dense()
+
+    b_full = xp.asarray(rng.standard_normal((n, 3)) + 1j * rng.standard_normal((n, 3)))
+    b_loc = b_full[start:end, :]
+    x_exact = xp.linalg.solve(a_full_dense, b_full)
+
+    a_dcsx = _distribute_matrix(a_real, "dcsx", offsets)
+    a_lr_loc = LowRankOperator(a_dcsx, obc_update, local_rows=(start, end))
+
+    solver_dtype = xp.float64 if woodbury_cap else xp.complex128
+    with SchwarzPreconditioner(
+        op,
+        lambda: SuperLU(matrix_dtype=solver_dtype),
+        cap_strength=0.6,
+        mode="ras",
+        dtype=xp.complex128,
+        comm=comm.block,
+        woodbury_cap=woodbury_cap,
+    ) as precond:
+        precond.analyze(a_lr_loc)
+        precond.factorize(a_lr_loc)
+        solver = BlockGMRES(
+            rtol=1e-10, restart=12, maxiter=50, precond_side="right", comm=comm.block
+        )
+        x_dist, info = solver.solve(a_lr_loc, b_loc, M=precond)
+
+    assert info == 0
+    xp.testing.assert_allclose(x_dist, x_exact[start:end, :], atol=1e-9)
