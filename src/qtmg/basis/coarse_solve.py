@@ -3,9 +3,18 @@
 """Coarse-space Galerkin / Petrov-Galerkin preconditioner."""
 
 from collections.abc import Callable
+from typing import Self
 
 from qtmg.basis.basis import CoarseBasis
+from qtmg.redistribution.redistribution import (
+    _all_gather_rows,
+    _all_reduce_sum,
+    _build_row_gather_info,
+    _to_local_csr,
+)
 from qttools import NDArray, sparse, xp
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 from qttools.wave_function_solver.solver import WFSolver
 
@@ -58,6 +67,10 @@ class CoarsePreconditioner(LinearOperator):
     dtype : data-type, optional
         Operator and coarse-matrix data type. Default is
         ``xp.complex128``.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed execution. If ``None`` and
+        ``basis`` is a distributed :class:`CoarseBasis`, inherits
+        ``basis.comm``.
 
     """
 
@@ -68,11 +81,16 @@ class CoarsePreconditioner(LinearOperator):
         *,
         restriction: sparse.spmatrix | str = "galerkin",
         dtype=xp.complex128,
+        comm: _SubCommunicator | None = None,
     ) -> None:
         if isinstance(basis, CoarseBasis):
             prolongation = basis.prolongation
+            if comm is not None and basis.comm is not None and comm is not basis.comm:
+                raise ValueError("Provided 'comm' does not match basis.comm.")
+            resolved_comm = comm if comm is not None else basis.comm
         elif sparse.issparse(basis):
             prolongation = basis
+            resolved_comm = comm
         else:
             raise TypeError("basis must be a CoarseBasis instance or a sparse matrix.")
 
@@ -93,8 +111,24 @@ class CoarsePreconditioner(LinearOperator):
             )
 
         self._dtype = xp.dtype(dtype)
-        n_orbitals, n_coarse = prolongation.shape
-        super().__init__(dtype=self._dtype, shape=(n_orbitals, n_orbitals))
+        n_local_rows, n_coarse = prolongation.shape
+        super().__init__(dtype=self._dtype, shape=(n_local_rows, n_local_rows))
+
+        self.comm: _SubCommunicator | None = resolved_comm
+        self._is_distributed = resolved_comm is not None and resolved_comm.size > 1
+        if self._is_distributed:
+            assert resolved_comm is not None
+            (
+                self._row_counts,
+                self._n_global,
+                self._uniform_rows,
+                self._gather_mask,
+            ) = _build_row_gather_info(n_local_rows, resolved_comm)
+        else:
+            self._row_counts = None
+            self._n_global = int(n_local_rows)
+            self._uniform_rows = True
+            self._gather_mask = None
 
         self._n_coarse = int(n_coarse)
         self._prolongation = prolongation.astype(self._dtype).tocsc()
@@ -116,9 +150,9 @@ class CoarsePreconditioner(LinearOperator):
             else:  # "least_squares": built in preprocess(a)
                 self._restriction = None
         elif sparse.issparse(restriction):
-            if restriction.shape != (n_coarse, n_orbitals):
+            if restriction.shape != (n_coarse, n_local_rows):
                 raise ValueError(
-                    f"Expected restriction of shape {(n_coarse, n_orbitals)}, "
+                    f"Expected restriction of shape {(n_coarse, n_local_rows)}, "
                     f"got {restriction.shape}."
                 )
             self._restriction_mode = "custom"
@@ -150,7 +184,7 @@ class CoarsePreconditioner(LinearOperator):
         return self._coarse_matrix
 
     @profiler.profile(label="CoarsePreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix) -> None:
+    def preprocess(self, a: sparse.spmatrix | DCSX) -> None:
         """Projects :math:`A_c = R A P` and factorizes the coarse system.
 
         Can be called repeatedly for different fine matrices (e.g., at
@@ -158,13 +192,13 @@ class CoarsePreconditioner(LinearOperator):
 
         Parameters
         ----------
-        a : sparse.spmatrix
-            Global fine-grid system matrix of shape
-            ``(n_orbitals, n_orbitals)``.
+        a : sparse.spmatrix or DCSX
+            Fine-grid system matrix of shape ``(n_orbitals, n_orbitals)``
+            in serial mode, or local row-block slice of shape
+            ``(n_local_rows, n_orbitals)`` in distributed mode.
 
         """
-        if a.shape != self.shape:
-            raise ValueError(f"Expected matrix of shape {self.shape}, got {a.shape}.")
+        a_csr = _to_local_csr(a, (self.shape[0], self._n_global), dtype=self._dtype)
 
         if self._n_coarse == 0:
             self._coarse_matrix = sparse.csc_matrix((0, 0), dtype=self._dtype)
@@ -174,16 +208,22 @@ class CoarsePreconditioner(LinearOperator):
         with profiler.profile_range(
             label="CoarsePreconditioner: project", level="default"
         ):
-            a_csr = a.astype(self._dtype).tocsr()
-
             if self._restriction_mode == "least_squares":
-                ap_dense = xp.empty((self.shape[0], self._n_coarse), dtype=self._dtype)
+                ap_local = xp.empty((self.shape[0], self._n_coarse), dtype=self._dtype)
                 for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
                     j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
                     p_chunk = self._prolongation[:, j0:j1].toarray()
-                    ap_dense[:, j0:j1] = a_csr @ p_chunk
-                self._restriction = sparse.csr_matrix(ap_dense.conj().T)
-                a_c = sparse.csc_matrix(ap_dense.conj().T @ ap_dense)
+                    if self._is_distributed:
+                        assert self.comm is not None
+                        p_chunk = _all_gather_rows(
+                            p_chunk, self.comm, self._uniform_rows, self._gather_mask
+                        )
+                    ap_local[:, j0:j1] = a_csr @ p_chunk
+                self._restriction = sparse.csr_matrix(ap_local.conj().T)
+                a_c_dense = ap_local.conj().T @ ap_local
+                if self._is_distributed:
+                    a_c_dense = _all_reduce_sum(a_c_dense, self.comm)
+                a_c = sparse.csc_matrix(a_c_dense)
             else:
                 assert self._restriction is not None
                 a_c_dense = xp.empty(
@@ -192,11 +232,18 @@ class CoarsePreconditioner(LinearOperator):
                 for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
                     j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
                     p_chunk = self._prolongation[:, j0:j1].toarray()
+                    if self._is_distributed:
+                        assert self.comm is not None
+                        p_chunk = _all_gather_rows(
+                            p_chunk, self.comm, self._uniform_rows, self._gather_mask
+                        )
                     ap_chunk = a_csr @ p_chunk
                     a_c_dense[:, j0:j1] = self._restriction @ ap_chunk
+                if self._is_distributed:
+                    a_c_dense = _all_reduce_sum(a_c_dense, self.comm)
                 a_c = sparse.csc_matrix(a_c_dense)
 
-        # Analyze and factorize the projected coarse matrix.
+        # Analyze and factorize the projected coarse matrix (replicated on all ranks).
         fmt = self._solver.preferred_format
         a_c_solver = a_c.asformat(fmt)
         if fmt == "csr":
@@ -220,17 +267,33 @@ class CoarsePreconditioner(LinearOperator):
 
         x = xp.asarray(x, dtype=self._dtype)
         is_1d = x.ndim == 1
+        x_2d = x[:, None] if is_1d else x
+        if x_2d.shape[1] == 0:
+            return xp.empty((self.shape[0], 0), dtype=self._dtype)
         if self._n_coarse == 0:
             return xp.zeros_like(x)
 
         assert self._restriction is not None
-        x_2d = x[:, None] if is_1d else x
         r_c = self._restriction @ x_2d
+        if self._is_distributed:
+            r_c = _all_reduce_sum(r_c, self.comm)
         y_c = self._solver.solve(r_c)
         if y_c.ndim == 1:
             y_c = y_c[:, None]
         y = self._prolongation @ y_c
         return y[:, 0] if is_1d else y
+
+    def close(self) -> None:
+        """Releases coarse solver resources and cached coarse matrix."""
+        self._solver.close()
+        self._coarse_matrix = None
+        self._is_preprocessed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _matvec(self, x: NDArray) -> NDArray:
         return self._apply(x)

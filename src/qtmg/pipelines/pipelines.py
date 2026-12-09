@@ -3,8 +3,12 @@
 """Composable preconditioner pipelines (additive, multiplicative, V-cycle)."""
 
 from collections.abc import Sequence
+from typing import Self
 
+from qtmg.redistribution.redistribution import _all_gather_rows, _build_row_gather_info
 from qttools import NDArray, sparse, xp
+from qttools.comm.comm import _SubCommunicator
+from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 
 if sparse.__name__ == "cupyx.scipy.sparse":
@@ -42,17 +46,77 @@ def _validate_operators(
     return ops, shape, resolved_dtype
 
 
-def _preprocess_unique(operators: Sequence[LinearOperator], a: sparse.spmatrix) -> None:
-    """Calls ``preprocess(a)`` once per unique operator instance that supports it."""
+def _resolve_comm(
+    operators: Sequence[LinearOperator],
+    comm: _SubCommunicator | None,
+) -> _SubCommunicator | None:
+    """Resolves the active communicator from ``comm`` and component operators."""
+    op_comms: list[_SubCommunicator] = []
+    for op in operators:
+        op_comm = getattr(op, "comm", None)
+        if op_comm is not None and op_comm.size > 1:
+            op_comms.append(op_comm)
+
+    if comm is not None:
+        if comm.size > 1:
+            for op_comm in op_comms:
+                if op_comm is not comm:
+                    raise ValueError(
+                        "Component operator communicator does not match provided 'comm'."
+                    )
+        elif op_comms:
+            raise ValueError(
+                "Component operators use a distributed communicator, but a "
+                "single-rank 'comm' was provided."
+            )
+        return comm
+
+    if not op_comms:
+        return None
+
+    inferred = op_comms[0]
+    for op_comm in op_comms[1:]:
+        if op_comm is not inferred:
+            raise ValueError(
+                "Component operators use conflicting distributed communicators."
+            )
+    return inferred
+
+
+def _validate_matrix(
+    a: sparse.spmatrix | LinearOperator | DCSX,
+    n_local_rows: int,
+    n_global: int,
+    is_distributed: bool,
+) -> None:
+    """Validates system matrix symmetry and shape for serial or distributed mode."""
+    if isinstance(a, DCSX) and a.symmetry is not None:
+        raise ValueError(
+            "Only full (non-symmetric) DCSX matrices are supported "
+            f"(got symmetry={a.symmetry!r})."
+        )
+    expected_shape = (
+        (n_local_rows, n_global) if is_distributed else (n_local_rows, n_local_rows)
+    )
+    if a.shape != expected_shape:
+        raise ValueError(f"Expected matrix of shape {expected_shape}, got {a.shape}.")
+
+
+def _call_unique(
+    operators: Sequence[LinearOperator],
+    method_name: str,
+    *args,
+) -> None:
+    """Calls ``method_name(*args)`` once per unique operator instance that supports it."""
     seen: set[int] = set()
     for op in operators:
         op_id = id(op)
         if op_id in seen:
             continue
         seen.add(op_id)
-        preprocess_fn = getattr(op, "preprocess", None)
-        if callable(preprocess_fn):
-            preprocess_fn(a)
+        fn = getattr(op, method_name, None)
+        if callable(fn):
+            fn(*args)
 
 
 class AdditivePreconditioner(LinearOperator):
@@ -72,6 +136,10 @@ class AdditivePreconditioner(LinearOperator):
     dtype : data-type, optional
         Operator data type. If ``None``, inferred by promoting the
         dtypes of ``operators``.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed execution. If ``None``,
+        inferred from component operators when any expose a distributed
+        ``.comm`` attribute.
 
     """
 
@@ -81,6 +149,7 @@ class AdditivePreconditioner(LinearOperator):
         weights: Sequence[float] | None = None,
         *,
         dtype=None,
+        comm: _SubCommunicator | None = None,
     ) -> None:
         ops, shape, resolved_dtype = _validate_operators(operators, dtype)
         if weights is None:
@@ -95,13 +164,31 @@ class AdditivePreconditioner(LinearOperator):
         super().__init__(dtype=resolved_dtype, shape=shape)
         self.operators = ops
         self.weights = resolved_weights
+        self.comm: _SubCommunicator | None = _resolve_comm(ops, comm)
+        self._is_distributed = self.comm is not None and self.comm.size > 1
+        if self._is_distributed:
+            assert self.comm is not None
+            _, self._n_global, _, _ = _build_row_gather_info(shape[0], self.comm)
+        else:
+            self._n_global = int(shape[0])
+
+    @profiler.profile(label="AdditivePreconditioner: analyze", level="default")
+    def analyze(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
+        """Analyzes every unique component operator that defines ``analyze``."""
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
+        _call_unique(self.operators, "analyze", a)
+
+    @profiler.profile(label="AdditivePreconditioner: factorize", level="default")
+    def factorize(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
+        """Factorizes every unique component operator that defines ``factorize``."""
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
+        _call_unique(self.operators, "factorize", a)
 
     @profiler.profile(label="AdditivePreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix) -> None:
+    def preprocess(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
         """Preprocesses every unique component operator that defines ``preprocess``."""
-        if a.shape != self.shape:
-            raise ValueError(f"Expected matrix of shape {self.shape}, got {a.shape}.")
-        _preprocess_unique(self.operators, a)
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
+        _call_unique(self.operators, "preprocess", a)
 
     @profiler.profile(label="AdditivePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
@@ -112,6 +199,20 @@ class AdditivePreconditioner(LinearOperator):
                 continue
             y += weight * (op @ x)
         return y
+
+    def reset(self) -> None:
+        """Resets every unique component operator that defines ``reset``."""
+        _call_unique(self.operators, "reset")
+
+    def close(self) -> None:
+        """Closes every unique component operator that defines ``close``."""
+        _call_unique(self.operators, "close")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _matvec(self, x: NDArray) -> NDArray:
         return self._apply(x)
@@ -150,6 +251,10 @@ class MultiplicativePreconditioner(LinearOperator):
     dtype : data-type, optional
         Operator data type. If ``None``, inferred by promoting the
         dtypes of ``operators``.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed execution. If ``None``,
+        inferred from component operators when any expose a distributed
+        ``.comm`` attribute.
 
     """
 
@@ -158,19 +263,58 @@ class MultiplicativePreconditioner(LinearOperator):
         operators: Sequence[LinearOperator],
         *,
         dtype=None,
+        comm: _SubCommunicator | None = None,
     ) -> None:
         ops, shape, resolved_dtype = _validate_operators(operators, dtype)
         super().__init__(dtype=resolved_dtype, shape=shape)
         self.operators = ops
-        self._a: sparse.spmatrix | LinearOperator | None = None
+        self.comm: _SubCommunicator | None = _resolve_comm(ops, comm)
+        self._is_distributed = self.comm is not None and self.comm.size > 1
+        if self._is_distributed:
+            assert self.comm is not None
+            (
+                self._row_counts,
+                self._n_global,
+                self._uniform_rows,
+                self._gather_mask,
+            ) = _build_row_gather_info(shape[0], self.comm)
+        else:
+            self._row_counts = None
+            self._n_global = int(shape[0])
+            self._uniform_rows = True
+            self._gather_mask = None
+        self._a: sparse.spmatrix | LinearOperator | DCSX | None = None
+
+    @profiler.profile(label="MultiplicativePreconditioner: analyze", level="default")
+    def analyze(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
+        """Stores ``a`` and analyzes every unique stage operator that supports it."""
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
+        self._a = a
+        _call_unique(self.operators, "analyze", a)
+
+    @profiler.profile(label="MultiplicativePreconditioner: factorize", level="default")
+    def factorize(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
+        """Stores ``a`` and factorizes every unique stage operator that supports it."""
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
+        self._a = a
+        _call_unique(self.operators, "factorize", a)
 
     @profiler.profile(label="MultiplicativePreconditioner: preprocess", level="default")
-    def preprocess(self, a: sparse.spmatrix | LinearOperator) -> None:
+    def preprocess(self, a: sparse.spmatrix | LinearOperator | DCSX) -> None:
         """Stores the system matrix ``a`` and preprocesses unique stage operators."""
-        if a.shape != self.shape:
-            raise ValueError(f"Expected matrix of shape {self.shape}, got {a.shape}.")
+        _validate_matrix(a, self.shape[0], self._n_global, self._is_distributed)
         self._a = a
-        _preprocess_unique(self.operators, a)
+        _call_unique(self.operators, "preprocess", a)
+
+    def _apply_a(self, z: NDArray) -> NDArray:
+        assert self._a is not None
+        if self._is_distributed:
+            assert self.comm is not None
+            z_global = _all_gather_rows(
+                z, self.comm, self._uniform_rows, self._gather_mask
+            )
+            return self._a @ z_global
+        return self._a @ z
 
     @profiler.profile(label="MultiplicativePreconditioner: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
@@ -182,8 +326,24 @@ class MultiplicativePreconditioner(LinearOperator):
         r = xp.asarray(x, dtype=self.dtype)
         z = self.operators[0] @ r
         for op in self.operators[1:]:
-            z = z + op @ (r - self._a @ z)
+            z = z + op @ (r - self._apply_a(z))
         return z
+
+    def reset(self) -> None:
+        """Clears cached matrix and resets unique stage operators."""
+        self._a = None
+        _call_unique(self.operators, "reset")
+
+    def close(self) -> None:
+        """Clears cached matrix and closes unique stage operators."""
+        self._a = None
+        _call_unique(self.operators, "close")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _matvec(self, x: NDArray) -> NDArray:
         return self._apply(x)
@@ -199,6 +359,7 @@ def two_level_preconditioner(
     mode: str = "vcycle",
     weights: tuple[float, float] | None = None,
     dtype=None,
+    comm: _SubCommunicator | None = None,
 ) -> AdditivePreconditioner | MultiplicativePreconditioner:
     """Builds a standard two-level preconditioner from a smoother and coarse solver.
 
@@ -226,6 +387,9 @@ def two_level_preconditioner(
         modes).
     dtype : data-type, optional
         Optional operator data type.
+    comm : _SubCommunicator, optional
+        Subcommunicator for row-distributed execution. If ``None``,
+        inferred from ``smoother`` and ``coarse``.
 
     Returns
     -------
@@ -239,9 +403,13 @@ def two_level_preconditioner(
         raise ValueError("weights is only valid when mode='additive'.")
 
     if mode == "vcycle":
-        return MultiplicativePreconditioner([smoother, coarse, smoother], dtype=dtype)
+        return MultiplicativePreconditioner(
+            [smoother, coarse, smoother], dtype=dtype, comm=comm
+        )
     if mode == "multiplicative":
-        return MultiplicativePreconditioner([smoother, coarse], dtype=dtype)
+        return MultiplicativePreconditioner([smoother, coarse], dtype=dtype, comm=comm)
     if mode == "coarse_first":
-        return MultiplicativePreconditioner([coarse, smoother], dtype=dtype)
-    return AdditivePreconditioner([smoother, coarse], weights=weights, dtype=dtype)
+        return MultiplicativePreconditioner([coarse, smoother], dtype=dtype, comm=comm)
+    return AdditivePreconditioner(
+        [smoother, coarse], weights=weights, dtype=dtype, comm=comm
+    )

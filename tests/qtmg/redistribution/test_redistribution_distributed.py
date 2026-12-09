@@ -430,3 +430,110 @@ def test_distributed_error_handling():
     # Reject wrong shape.
     with pytest.raises(ValueError, match="Expected local matrix"):
         redist.redistribute_matrix(a_full)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("dtype", [xp.float64, xp.complex128])
+@pytest.mark.parametrize("custom_owner", [False, True])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_distributed_scatter_sparse_to_row_block(dtype, custom_owner, periodic):
+    """scatter_sparse_to_row_block reproduces global CSC row-block slices exactly."""
+    _configure_block_comm(comm.size)
+    a_full, overlapping = _grid_problem(
+        nx=11, ny=2, partitions=(5, 1, 1), periodic=periodic, hops=1, dtype=dtype
+    )
+    n = a_full.shape[0]
+    offsets = _row_offsets(n, comm.block.size)
+    start, end = int(offsets[comm.block.rank]), int(offsets[comm.block.rank + 1])
+
+    if custom_owner:
+        owner = np.array(
+            [(k * 2 + 1) % comm.block.size for k in range(overlapping.n_domains)],
+            dtype=np.int64,
+        )
+    else:
+        owner = None
+
+    redist = DomainRedistributor(
+        overlapping,
+        comm=comm.block,
+        row_offsets=offsets,
+        domain_owner=owner,
+    )
+
+    # Build a deterministic global sparse matrix P with 2 columns per domain.
+    rng = np.random.default_rng(77)
+    is_complex = xp.issubdtype(xp.dtype(dtype), xp.complexfloating)
+    cols_per_dom = 2
+    n_global_cols = overlapping.n_domains * cols_per_dom
+    p_global_dense = np.zeros(
+        (n, n_global_cols), dtype=np.complex128 if is_complex else np.float64
+    )
+    dom_blocks = []
+    for k in range(overlapping.n_domains):
+        idx_g = np.asarray(get_host(overlapping.indices[k]), dtype=np.int64)
+        blk = rng.standard_normal((idx_g.size, cols_per_dom))
+        if is_complex:
+            blk = blk + 1j * rng.standard_normal((idx_g.size, cols_per_dom))
+        p_global_dense[idx_g, k * cols_per_dom : (k + 1) * cols_per_dom] = blk
+        dom_blocks.append(blk)
+
+    # Assemble local union CSC matrix for this rank's owned domains.
+    row_parts = []
+    col_parts = []
+    val_parts = []
+    col_global_parts = []
+    local_col_cursor = 0
+    for k_loc, k_glob in enumerate(redist.local_domain_ids):
+        idx_l = redist.local_overlapping.indices[k_loc]
+        blk = xp.asarray(dom_blocks[k_glob], dtype=dtype)
+        row_parts.append(xp.tile(idx_l.astype(xp.int64), cols_per_dom))
+        col_parts.append(
+            xp.repeat(
+                xp.arange(
+                    local_col_cursor, local_col_cursor + cols_per_dom, dtype=xp.int64
+                ),
+                idx_l.size,
+            )
+        )
+        val_parts.append(blk.T.ravel())
+        col_global_parts.append(
+            xp.arange(
+                k_glob * cols_per_dom,
+                (k_glob + 1) * cols_per_dom,
+                dtype=xp.int64,
+            )
+        )
+        local_col_cursor += cols_per_dom
+
+    if local_col_cursor == 0:
+        local_mat = sparse.csc_matrix((redist.n_local_union, 0), dtype=dtype)
+        col_global = xp.empty(0, dtype=xp.int64)
+    else:
+        local_mat = sparse.csc_matrix(
+            (
+                xp.concatenate(val_parts),
+                (xp.concatenate(row_parts), xp.concatenate(col_parts)),
+            ),
+            shape=(redist.n_local_union, local_col_cursor),
+            dtype=dtype,
+        )
+        col_global = xp.concatenate(col_global_parts)
+
+    p_row = redist.scatter_sparse_to_row_block(local_mat, col_global, n_global_cols)
+    assert sparse.isspmatrix_csc(p_row)
+    assert p_row.shape == (end - start, n_global_cols)
+    assert p_row.dtype == xp.dtype(dtype)
+    xp.testing.assert_allclose(
+        p_row.toarray(),
+        xp.asarray(p_global_dense[start:end, :], dtype=dtype),
+        atol=1e-13,
+    )
+
+    # Zero global columns case.
+    p_empty = redist.scatter_sparse_to_row_block(
+        sparse.csc_matrix((redist.n_local_union, 0), dtype=dtype),
+        xp.empty(0, dtype=xp.int64),
+        0,
+    )
+    assert p_empty.shape == (end - start, 0)

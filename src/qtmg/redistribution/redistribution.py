@@ -40,6 +40,101 @@ def _as_nccl_view(arr: NDArray) -> NDArray:
     return arr
 
 
+def _gather_row_counts(n_local: int, comm: _SubCommunicator) -> np.ndarray:
+    """Gathers local row counts from all ranks in ``comm`` as a host int64 array."""
+    local_count = np.array([n_local], dtype=np.int64)
+    counts = np.empty(comm.size, dtype=np.int64)
+    comm.all_gather(local_count, counts, backend="device_mpi")
+    return counts
+
+
+def _build_row_gather_info(
+    n_local: int, comm: _SubCommunicator
+) -> tuple[np.ndarray, int, bool, NDArray | None]:
+    """Precomputes row-block gather metadata across ``comm``."""
+    row_counts = _gather_row_counts(n_local, comm)
+    n_global = int(np.sum(row_counts))
+    uniform_rows = bool(np.all(row_counts == row_counts[0]))
+    if uniform_rows:
+        gather_mask = None
+    else:
+        max_count = int(np.max(row_counts))
+        gather_mask = xp.zeros(max_count * comm.size, dtype=bool)
+        for r in range(comm.size):
+            gather_mask[max_count * r : max_count * r + int(row_counts[r])] = True
+    return row_counts, n_global, uniform_rows, gather_mask
+
+
+def _all_reduce_sum(arr: NDArray, comm: _SubCommunicator | None) -> NDArray:
+    """Sums an array across all ranks in ``comm`` (NCCL-safe for complex)."""
+    if comm is None or comm.size == 1:
+        return arr
+    send = xp.ascontiguousarray(arr)
+    if xp.iscomplexobj(send):
+        real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+        send_real = send.view(real_dtype)
+        recv_real = xp.empty_like(send_real)
+        comm.all_reduce(send_real, recv_real, op="sum")
+        return recv_real.view(send.dtype)
+    recv = xp.empty_like(send)
+    comm.all_reduce(send, recv, op="sum")
+    return recv
+
+
+def _all_gather_rows(
+    x: NDArray,
+    comm: _SubCommunicator,
+    uniform_rows: bool,
+    gather_mask: NDArray | None,
+) -> NDArray:
+    """All-gathers a row-distributed 1D or 2D array along axis 0."""
+    is_1d = x.ndim == 1
+    x_2d = x[:, None] if is_1d else x
+    if uniform_rows:
+        send = xp.ascontiguousarray(x_2d)
+        n_local, p = send.shape
+        recv = xp.empty((comm.size * n_local, p), dtype=send.dtype)
+        if xp.iscomplexobj(send):
+            real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+            comm.all_gather(send.view(real_dtype), recv.view(real_dtype))
+        else:
+            comm.all_gather(send, recv)
+        out = recv
+    else:
+        out = comm.all_gather_v(x_2d, axis=0, mask=gather_mask)
+    return out[:, 0] if is_1d else out
+
+
+def _sync_dtype(
+    dtype: xp.dtype | None,
+    comm: _SubCommunicator | None,
+) -> xp.dtype:
+    """Resolves a common promoted floating/complex dtype across ranks."""
+    if dtype is None:
+        local = np.array([0, 0], dtype=np.int64)
+    else:
+        dt = xp.dtype(dtype)
+        is_complex = 1 if xp.issubdtype(dt, xp.complexfloating) else 0
+        if dt in (xp.float32, xp.complex64):
+            prec = 1
+        else:
+            prec = 2
+        local = np.array([is_complex, prec], dtype=np.int64)
+
+    if comm is not None and comm.size > 1:
+        global_code = np.empty_like(local)
+        comm.all_reduce(local, global_code, op="max", backend="device_mpi")
+    else:
+        global_code = local
+
+    is_c, prec = int(global_code[0]), int(global_code[1])
+    if prec == 0:
+        return xp.dtype(xp.float64)
+    if is_c == 0:
+        return xp.dtype(xp.float32 if prec == 1 else xp.float64)
+    return xp.dtype(xp.complex64 if prec == 1 else xp.complex128)
+
+
 def _exchange_buffers(
     comm: _SubCommunicator,
     send_bufs: dict[int, NDArray],
@@ -735,3 +830,165 @@ class DomainRedistributor:
         for p, rows in self._core_recv_rows.items():
             y[rows] = recv_bufs[p]
         return y
+
+    @profiler.profile(
+        label="DomainRedistributor: scatter_sparse_to_row_block", level="default"
+    )
+    def scatter_sparse_to_row_block(
+        self,
+        local_mat: sparse.spmatrix,
+        col_global_indices: NDArray,
+        n_global_cols: int,
+        *,
+        dtype=None,
+    ) -> sparse.csc_matrix:
+        """Scatters a union-local sparse matrix with disjoint columns to row-block CSC.
+
+        Parameters
+        ----------
+        local_mat : sparse.spmatrix
+            Rank-local sparse matrix of shape ``(|U_r|, m_local)`` whose rows
+            are indexed in this rank's sorted union :math:`U_r` and whose
+            columns are owned exclusively by this rank.
+        col_global_indices : NDArray
+            1D integer array of length ``m_local`` mapping each local column
+            to its global column index in ``[0, n_global_cols)``.
+        n_global_cols : int
+            Total number of columns in the global matrix.
+        dtype : data-type, optional
+            Optional target dtype. If ``None``, inferred and promoted across
+            ranks from non-empty local matrices.
+
+        Returns
+        -------
+        sparse.csc_matrix
+            Row-block sparse CSC matrix of shape
+            ``(n_local_rows, n_global_cols)``.
+
+        """
+        if not sparse.issparse(local_mat):
+            raise TypeError("local_mat must be a sparse matrix.")
+        if local_mat.ndim != 2 or local_mat.shape[0] != self.n_local_union:
+            raise ValueError(
+                f"Expected local_mat of shape ({self.n_local_union}, m_local), "
+                f"got {local_mat.shape}."
+            )
+        m_local = int(local_mat.shape[1])
+        col_global = xp.asarray(col_global_indices, dtype=xp.int64)
+        if col_global.ndim != 1 or col_global.size != m_local:
+            raise ValueError(
+                f"col_global_indices must be 1D of length {m_local}, "
+                f"got shape {col_global.shape}."
+            )
+        n_global_cols = int(n_global_cols)
+        if n_global_cols < 0:
+            raise ValueError(
+                f"n_global_cols must be non-negative, got {n_global_cols}."
+            )
+
+        if dtype is not None:
+            out_dtype = xp.dtype(dtype)
+        else:
+            local_dt = local_mat.dtype if m_local > 0 else None
+            out_dtype = _sync_dtype(local_dt, self.comm)
+
+        if n_global_cols == 0:
+            return sparse.csc_matrix((self.n_local_rows, 0), dtype=out_dtype)
+
+        local_csr = local_mat.tocsr().astype(out_dtype, copy=False)
+
+        if self.comm is None or self.comm.size == 1:
+            if local_csr.nnz == 0:
+                return sparse.csc_matrix(
+                    (self.n_local_rows, n_global_cols), dtype=out_dtype
+                )
+            coo = local_csr.tocoo()
+            rows = self.local_global_indices[coo.row.astype(xp.int64, copy=False)]
+            cols = col_global[coo.col.astype(xp.int64, copy=False)]
+            data = coo.data.astype(out_dtype, copy=False)
+            return sparse.csc_matrix(
+                (data, (rows, cols)),
+                shape=(self.n_local_rows, n_global_cols),
+                dtype=out_dtype,
+            )
+
+        comm = self.comm
+        comm_size = comm.size
+
+        # Extract outgoing blocks for peers whose row-blocks intersect U_r.
+        send_rows: dict[int, NDArray] = {}
+        send_cols: dict[int, NDArray] = {}
+        send_data: dict[int, NDArray] = {}
+        send_nnz = np.zeros(comm_size, dtype=np.int64)
+
+        if m_local > 0 and local_csr.nnz > 0:
+            for p, sl in self._halo_recv_slices.items():
+                if sl.stop <= sl.start:
+                    continue
+                sub = local_csr[sl, :]
+                nnz = int(sub.nnz)
+                if nnz > 0:
+                    coo = sub.tocoo()
+                    send_rows[p] = coo.row.astype(xp.int64, copy=False)
+                    send_cols[p] = col_global[coo.col.astype(xp.int64, copy=False)]
+                    send_data[p] = coo.data.astype(out_dtype, copy=False)
+                    send_nnz[p] = nnz
+
+        recv_nnz = np.zeros(comm_size, dtype=np.int64)
+        comm.all_to_all(send_nnz, recv_nnz, backend="device_mpi")
+
+        recv_rows: dict[int, NDArray] = {}
+        recv_cols: dict[int, NDArray] = {}
+        recv_data: dict[int, NDArray] = {}
+        for p in self._halo_send_rows:
+            nnz = int(recv_nnz[p])
+            if nnz > 0:
+                recv_rows[p] = xp.empty(nnz, dtype=xp.int64)
+                recv_cols[p] = xp.empty(nnz, dtype=xp.int64)
+                recv_data[p] = xp.empty(nnz, dtype=out_dtype)
+
+        _exchange_buffers(comm, send_rows, recv_rows)
+        _exchange_buffers(comm, send_cols, recv_cols)
+        _exchange_buffers(comm, send_data, recv_data)
+
+        if self.n_local_rows == 0:
+            return sparse.csc_matrix((0, n_global_cols), dtype=out_dtype)
+
+        row_parts: list[NDArray] = []
+        col_parts: list[NDArray] = []
+        data_parts: list[NDArray] = []
+
+        # Self contribution (rows of U_r already owned by this rank).
+        if (
+            m_local > 0
+            and local_csr.nnz > 0
+            and self._halo_self_src.size > 0
+            and self._halo_self_slice.stop > self._halo_self_slice.start
+        ):
+            self_sub = local_csr[self._halo_self_slice, :]
+            if self_sub.nnz > 0:
+                coo = self_sub.tocoo()
+                row_parts.append(
+                    self._halo_self_src[coo.row.astype(xp.int64, copy=False)]
+                )
+                col_parts.append(col_global[coo.col.astype(xp.int64, copy=False)])
+                data_parts.append(coo.data.astype(out_dtype, copy=False))
+
+        for p in sorted(recv_rows):
+            row_parts.append(self._halo_send_rows[p][recv_rows[p]])
+            col_parts.append(recv_cols[p])
+            data_parts.append(recv_data[p])
+
+        if not row_parts:
+            return sparse.csc_matrix(
+                (self.n_local_rows, n_global_cols), dtype=out_dtype
+            )
+
+        all_rows = xp.concatenate(row_parts)
+        all_cols = xp.concatenate(col_parts)
+        all_data = xp.concatenate(data_parts)
+        return sparse.csc_matrix(
+            (all_data, (all_rows, all_cols)),
+            shape=(self.n_local_rows, n_global_cols),
+            dtype=out_dtype,
+        )

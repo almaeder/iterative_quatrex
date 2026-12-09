@@ -5,7 +5,9 @@
 from abc import ABC, abstractmethod
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
+from qtmg.redistribution.redistribution import DomainRedistributor, _to_local_csr
 from qttools import sparse, xp
+from qttools.datastructures.dcsx import DCSX
 
 
 class LocalEigenproblem(ABC):
@@ -56,12 +58,14 @@ class HamiltonianOverlapProblem(LocalEigenproblem):
 
     Parameters
     ----------
-    h : sparse.spmatrix
+    h : sparse.spmatrix or DCSX
         Global Hamiltonian (or effective operator) matrix of shape
-        ``(n_orbitals, n_orbitals)``.
-    s : sparse.spmatrix, optional
-        Global overlap matrix of shape ``(n_orbitals, n_orbitals)``.
-        If ``None``, a standard eigenvalue problem ``H_k v = lam v`` is
+        ``(n_orbitals, n_orbitals)`` in serial mode, or local row-block
+        slice of shape ``(n_local_rows, n_orbitals)`` when
+        ``redistributor`` is provided.
+    s : sparse.spmatrix or DCSX, optional
+        Global (or local row-block) overlap matrix matching ``h``. If
+        ``None``, a standard eigenvalue problem ``H_k v = lam v`` is
         formed.
     cap_strength : float, optional
         Strength :math:`s` of an optional quadratic CAP potential
@@ -71,24 +75,41 @@ class HamiltonianOverlapProblem(LocalEigenproblem):
         Optional target dtype for the extracted submatrices. If
         ``None``, preserves the input matrix dtype (promoting to
         complex if ``cap_strength != 0``).
+    redistributor : DomainRedistributor, optional
+        Pre-built redistributor for distributed row-block inputs. When
+        provided, ``h`` and ``s`` are redistributed once onto the
+        rank-local orbital union ``(|U_r|, |U_r|)`` and CAP scaling uses
+        ``redistributor.global_reach``.
 
     """
 
     def __init__(
         self,
-        h: sparse.spmatrix,
-        s: sparse.spmatrix | None = None,
+        h: sparse.spmatrix | DCSX,
+        s: sparse.spmatrix | DCSX | None = None,
         *,
         cap_strength: float = 0.0,
         dtype: xp.dtype | None = None,
+        redistributor: DomainRedistributor | None = None,
     ) -> None:
-        if h.ndim != 2 or h.shape[0] != h.shape[1]:
-            raise ValueError(f"h must be a square 2D matrix, got shape {h.shape}.")
-        if s is not None and s.shape != h.shape:
-            raise ValueError(f"s shape {s.shape} does not match h shape {h.shape}.")
+        self.redistributor = redistributor
+        if redistributor is not None:
+            self._h = redistributor.redistribute_matrix(h, filter_cols=True)
+            self._s = (
+                redistributor.redistribute_matrix(s, filter_cols=True)
+                if s is not None
+                else None
+            )
+            self._reach: float | None = redistributor.global_reach
+        else:
+            if len(h.shape) != 2 or h.shape[0] != h.shape[1]:
+                raise ValueError(f"h must be a square 2D matrix, got shape {h.shape}.")
+            if s is not None and s.shape != h.shape:
+                raise ValueError(f"s shape {s.shape} does not match h shape {h.shape}.")
+            self._h = _to_local_csr(h, h.shape)
+            self._s = _to_local_csr(s, s.shape) if s is not None else None
+            self._reach = None
 
-        self._h = h.tocsr()
-        self._s = s.tocsr() if s is not None else None
         self.cap_strength = float(cap_strength)
         if dtype is None:
             base_dtype = (
@@ -136,9 +157,13 @@ class HamiltonianOverlapProblem(LocalEigenproblem):
         h_k = self._h[idx, :][:, idx].astype(self.dtype).tocsc()
 
         if self.cap_strength != 0.0:
-            reach = max(
-                (float(d.max()) for d in overlapping.distances if d.size),
-                default=0.0,
+            reach = (
+                self._reach
+                if self._reach is not None
+                else max(
+                    (float(d.max()) for d in overlapping.distances if d.size),
+                    default=0.0,
+                )
             )
             if reach > 0.0:
                 ramp = (overlapping.distances[domain_id] / reach) ** 2
