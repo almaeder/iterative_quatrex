@@ -206,6 +206,11 @@ class BenchmarkRow:
     t_solve: float
     woodbury_obc: bool = False
     woodbury_cap: bool = False
+    woodbury_rhs_chunk_size: str = "None"
+    rtol: float = 1e-6
+    restart: int = 100
+    maxiter: int = 100
+    reanalyze: bool = False
 
 
 CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
@@ -249,6 +254,11 @@ class TwoLevelBenchmarkRow:
     t_solve: float
     woodbury_obc: bool = False
     woodbury_cap: bool = False
+    woodbury_rhs_chunk_size: str = "None"
+    rtol: float = 1e-6
+    restart: int = 100
+    maxiter: int = 100
+    reanalyze: bool = False
 
 
 TWO_LEVEL_CSV_FIELDNAMES = [f.name for f in fields(TwoLevelBenchmarkRow)]
@@ -277,48 +287,62 @@ class DirectBenchmarkRow:
     t_solve: float
     t_total: float
     max_rel_res: float
+    reanalyze: bool = False
 
 
 DIRECT_CSV_FIELDNAMES = [f.name for f in fields(DirectBenchmarkRow)]
 
 
-def append_result_csv(csv_path: Path, row: BenchmarkRow) -> None:
-    """Appends a ``BenchmarkRow`` to ``csv_path`` (rank 0 only)."""
+def _append_csv_row(
+    csv_path: Path, fieldnames: list[str], row_dict: dict[str, Any]
+) -> None:
+    """Appends ``row_dict`` to ``csv_path``, upgrading an older header if needed."""
     if comm.rank != 0:
         return
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
-        if write_header:
+    if csv_path.exists() and csv_path.stat().st_size > 0:
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            if existing_fields != fieldnames:
+                existing_rows = list(reader)
+            else:
+                existing_rows = None
+        if existing_rows is not None:
+            merged_fields = list(fieldnames)
+            for col in existing_fields:
+                if col not in merged_fields:
+                    merged_fields.append(col)
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=merged_fields)
+                writer.writeheader()
+                for old_row in existing_rows:
+                    writer.writerow({k: old_row.get(k, "") for k in merged_fields})
+                writer.writerow({k: row_dict.get(k, "") for k in merged_fields})
+            return
+        with open(csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writerow(row_dict)
+    else:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-        writer.writerow(asdict(row))
+            writer.writerow(row_dict)
+
+
+def append_result_csv(csv_path: Path, row: BenchmarkRow) -> None:
+    """Appends a ``BenchmarkRow`` to ``csv_path`` (rank 0 only)."""
+    _append_csv_row(csv_path, CSV_FIELDNAMES, asdict(row))
 
 
 def append_two_level_result_csv(csv_path: Path, row: TwoLevelBenchmarkRow) -> None:
     """Appends a ``TwoLevelBenchmarkRow`` to ``csv_path`` (rank 0 only)."""
-    if comm.rank != 0:
-        return
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=TWO_LEVEL_CSV_FIELDNAMES)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(asdict(row))
+    _append_csv_row(csv_path, TWO_LEVEL_CSV_FIELDNAMES, asdict(row))
 
 
 def append_direct_result_csv(csv_path: Path, row: DirectBenchmarkRow) -> None:
     """Appends a ``DirectBenchmarkRow`` to ``csv_path`` (rank 0 only)."""
-    if comm.rank != 0:
-        return
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=DIRECT_CSV_FIELDNAMES)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(asdict(row))
+    _append_csv_row(csv_path, DIRECT_CSV_FIELDNAMES, asdict(row))
 
 
 def build_verified_partition(

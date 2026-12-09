@@ -4,11 +4,208 @@
 
 import argparse
 import csv
+import hashlib
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+
+def format_bool_flag(name: str, value: bool) -> str:
+    """Formats a boolean benchmark option as ``<name>-on`` or ``<name>-off``."""
+    return f"{name}-{'on' if value else 'off'}"
+
+
+def format_sweep_values(values: Sequence[object]) -> str:
+    """Formats a sequence of sweep values into a compact filename segment."""
+    seen: list[str] = []
+    for v in values:
+        s = "None" if v is None or str(v).strip() == "" else str(v).strip()
+        if s not in seen:
+            seen.append(s)
+    return "-".join(seen)
+
+
+def format_obc_tag(
+    *,
+    low_rank_obc: bool,
+    woodbury_obc: bool = False,
+    woodbury_cap: bool = False,
+    woodbury_rhs_chunk_size: int | str | None = None,
+) -> str:
+    """Builds an explicit, canonical tag encoding all OBC/Woodbury options."""
+    wchunk_str = (
+        "None"
+        if woodbury_rhs_chunk_size is None or str(woodbury_rhs_chunk_size).strip() == ""
+        else str(woodbury_rhs_chunk_size).strip()
+    )
+    return "_".join(
+        [
+            format_bool_flag("lrobc", low_rank_obc),
+            format_bool_flag("wobc", woodbury_obc),
+            format_bool_flag("wcap", woodbury_cap),
+            f"wchunk-{wchunk_str}",
+        ]
+    )
+
+
+def format_direct_obc_tag(*, low_rank_obc: bool, reanalyze: bool = False) -> str:
+    """Builds an explicit, canonical tag for direct-solver OBC/reanalyze options."""
+    return "_".join(
+        [
+            format_bool_flag("lrobc", low_rank_obc),
+            format_bool_flag("reanalyze", reanalyze),
+        ]
+    )
+
+
+def _fmt_seq_or_val(val: object) -> str:
+    if isinstance(val, (list, tuple)):
+        return format_sweep_values(val)
+    return "None" if val is None or str(val).strip() == "" else str(val).strip()
+
+
+def format_schwarz_options_tag(
+    *,
+    backend: str,
+    n_ranks: int,
+    low_rank_obc: bool,
+    woodbury_obc: bool = False,
+    woodbury_cap: bool = False,
+    woodbury_rhs_chunk_size: int | str | None = None,
+    domain_size: float | Sequence[float],
+    overlap: float | Sequence[float],
+    cap_strength: float | Sequence[float],
+    chunk_size: int | str | None | Sequence[int | str | None],
+    rtol: float = 1e-6,
+    restart: int = 100,
+    maxiter: int = 100,
+    reanalyze: bool = False,
+    is_two_level: bool = False,
+    n_modes: int | Sequence[int] | None = None,
+    restriction: str | Sequence[str] | None = None,
+    two_level_mode: str | Sequence[str] | None = None,
+) -> str:
+    """Builds a unique, self-describing option tag (including defaults) for Schwarz plots."""
+    obc_tag = format_obc_tag(
+        low_rank_obc=low_rank_obc,
+        woodbury_obc=woodbury_obc,
+        woodbury_cap=woodbury_cap,
+        woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+    )
+    parts = [
+        backend,
+        f"r{n_ranks}",
+        obc_tag,
+        f"dom{_fmt_seq_or_val(domain_size)}",
+        f"ov{_fmt_seq_or_val(overlap)}",
+        f"cap{_fmt_seq_or_val(cap_strength)}",
+    ]
+    if is_two_level:
+        parts.extend(
+            [
+                f"m{_fmt_seq_or_val(n_modes)}",
+                _fmt_seq_or_val(restriction),
+                _fmt_seq_or_val(two_level_mode),
+            ]
+        )
+    parts.extend(
+        [
+            f"chunk-{_fmt_seq_or_val(chunk_size)}",
+            f"rtol{float(rtol):g}",
+            f"rst{int(restart)}",
+            f"maxit{int(maxiter)}",
+            format_bool_flag("reanalyze", reanalyze),
+        ]
+    )
+    return "_".join(parts)
+
+
+def _derive_schwarz_breakdown_tag(device_rows: list[dict]) -> str:
+    """Derives a unique filename suffix from the option values present in ``device_rows``."""
+    backends = format_sweep_values([r["backend"] for r in device_rows])
+    ranks = format_sweep_values([r["n_ranks"] for r in device_rows])
+    obc_tags = format_sweep_values(
+        [
+            format_obc_tag(
+                low_rank_obc=r["low_rank_obc"],
+                woodbury_obc=r["woodbury_obc"],
+                woodbury_cap=r["woodbury_cap"],
+                woodbury_rhs_chunk_size=r["woodbury_rhs_chunk_size"],
+            )
+            for r in device_rows
+        ]
+    )
+    doms = format_sweep_values([r["domain_size"] for r in device_rows])
+    ovs = format_sweep_values([r["overlap"] for r in device_rows])
+    caps = format_sweep_values([r["cap_strength"] for r in device_rows])
+    chunks = format_sweep_values([r["chunk_size"] for r in device_rows])
+    rtols = format_sweep_values([f"{r['rtol']:g}" for r in device_rows])
+    restarts = format_sweep_values([r["restart"] for r in device_rows])
+    maxiters = format_sweep_values([r["maxiter"] for r in device_rows])
+    reanalyzes = format_sweep_values(
+        [format_bool_flag("reanalyze", r["reanalyze"]) for r in device_rows]
+    )
+    parts = [
+        backends,
+        f"r{ranks}",
+        obc_tags,
+        f"dom{doms}",
+        f"ov{ovs}",
+        f"cap{caps}",
+    ]
+    if any(r["is_two_level"] for r in device_rows):
+        modes = format_sweep_values(
+            [r["n_modes"] for r in device_rows if r["n_modes"] is not None]
+        )
+        restrs = format_sweep_values(
+            [r["restriction"] for r in device_rows if r["restriction"] is not None]
+        )
+        tl_modes = format_sweep_values(
+            [
+                r["two_level_mode"]
+                for r in device_rows
+                if r["two_level_mode"] is not None
+            ]
+        )
+        parts.extend([f"m{modes}", restrs, tl_modes])
+    parts.extend(
+        [
+            f"chunk-{chunks}",
+            f"rtol{rtols}",
+            f"rst{restarts}",
+            f"maxit{maxiters}",
+            reanalyzes,
+        ]
+    )
+    tag = "_".join(parts)
+    if len(tag) > 180:
+        digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:10]
+        tag = f"{tag[:165]}_h{digest}"
+    return tag
+
+
+def _derive_direct_breakdown_tag(device_rows: list[dict]) -> str:
+    """Derives a unique filename suffix from direct-solver rows for one device."""
+    solvers = format_sweep_values([r["solver"] for r in device_rows])
+    backends = format_sweep_values([r["backend"] for r in device_rows])
+    ranks = format_sweep_values([r["n_ranks"] for r in device_rows])
+    lrobcs = format_sweep_values(
+        [format_bool_flag("lrobc", r["low_rank_obc"]) for r in device_rows]
+    )
+    views = format_sweep_values([r["matrix_view"] for r in device_rows])
+    reanalyzes = format_sweep_values(
+        [format_bool_flag("reanalyze", r["reanalyze"]) for r in device_rows]
+    )
+    tag = "_".join(
+        [solvers, backends, f"r{ranks}", lrobcs, f"view-{views}", reanalyzes]
+    )
+    if len(tag) > 180:
+        digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:10]
+        tag = f"{tag[:165]}_h{digest}"
+    return tag
 
 
 def _parse_chunk_iters(raw: str) -> list[int]:
@@ -77,6 +274,15 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "t_factorize": t_factorize,
         "t_pre": t_pre,
         "t_solve": float(raw["t_solve"]),
+        "woodbury_obc": raw.get("woodbury_obc", "").strip().lower() == "true",
+        "woodbury_cap": raw.get("woodbury_cap", "").strip().lower() == "true",
+        "woodbury_rhs_chunk_size": (
+            raw.get("woodbury_rhs_chunk_size", "").strip() or "None"
+        ),
+        "rtol": float(raw["rtol"]) if raw.get("rtol", "").strip() else 1e-6,
+        "restart": int(raw["restart"]) if raw.get("restart", "").strip() else 100,
+        "maxiter": int(raw["maxiter"]) if raw.get("maxiter", "").strip() else 100,
+        "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
     }
 
 
@@ -101,6 +307,7 @@ def _parse_direct_row(raw: dict[str, str]) -> dict:
         "t_solve": float(raw["t_solve"]),
         "t_total": float(raw["t_total"]),
         "max_rel_res": float(raw["max_rel_res"]),
+        "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
     }
 
 
@@ -633,6 +840,7 @@ def generate_plots(
     *,
     device_filter: str | None = None,
     include_device_subdir: bool = True,
+    breakdown_tag: str | None = None,
 ) -> list[Path]:
     """Generates plots from Schwarz and/or direct-solver benchmark CSV files."""
     rows, direct_rows = load_all_rows(csv_paths)
@@ -668,11 +876,18 @@ def generate_plots(
             r["backend"],
             r["n_ranks"],
             r["low_rank_obc"],
+            r["woodbury_obc"],
+            r["woodbury_cap"],
+            r["woodbury_rhs_chunk_size"],
             r["domain_size"],
             r["overlap"],
             r["partitions"],
             r["cap_strength"],
             r["chunk_size"],
+            r["rtol"],
+            r["restart"],
+            r["maxiter"],
+            r["reanalyze"],
             r["is_two_level"],
             r["n_modes"],
             r["restriction"],
@@ -685,10 +900,17 @@ def generate_plots(
             r["backend"],
             r["n_ranks"],
             r["low_rank_obc"],
+            r["woodbury_obc"],
+            r["woodbury_cap"],
+            r["woodbury_rhs_chunk_size"],
             r["domain_size"],
             r["overlap"],
             r["partitions"],
             r["chunk_size"],
+            r["rtol"],
+            r["restart"],
+            r["maxiter"],
+            r["reanalyze"],
             r["is_two_level"],
             r["n_modes"],
             r["restriction"],
@@ -697,15 +919,21 @@ def generate_plots(
         timing_groups[timing_key][r["cap_strength"]].append(r)
 
         if r["has_split_pre"]:
-            obc_tag = "lowrank" if r["low_rank_obc"] else "fullobc"
+            obc_tag = format_obc_tag(
+                low_rank_obc=r["low_rank_obc"],
+                woodbury_obc=r["woodbury_obc"],
+                woodbury_cap=r["woodbury_cap"],
+                woodbury_rhs_chunk_size=r["woodbury_rhs_chunk_size"],
+            )
             tl_suffix = (
                 f" 2lvl({r['two_level_mode']}/{r['restriction']}, m={r['n_modes']})"
                 if r["is_two_level"]
                 else ""
             )
             cfg_label = (
-                f"{r['backend']} r{r['n_ranks']} {obc_tag} "
-                f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']}"
+                f"{r['backend']} r{r['n_ranks']} {obc_tag}\n"
+                f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']} "
+                f"chunk{r['chunk_size']} {format_bool_flag('reanalyze', r['reanalyze'])}"
                 f"{tl_suffix}"
             )
             schwarz_by_device[r["device"]][cfg_label].append(r)
@@ -716,37 +944,63 @@ def generate_plots(
             backend,
             n_ranks,
             low_rank_obc,
+            woodbury_obc,
+            woodbury_cap,
+            woodbury_rhs_chunk_size,
             domain_size,
             overlap,
             partitions,
             cap_strength,
             chunk_size,
+            rtol,
+            restart,
+            maxiter,
+            reanalyze,
             is_two_level,
             n_modes,
             restriction,
             two_level_mode,
         ) = key
-        obc_tag = "lowrank" if low_rank_obc else "fullobc"
+        obc_tag = format_obc_tag(
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+        )
+        opt_tag = format_schwarz_options_tag(
+            backend=backend,
+            n_ranks=n_ranks,
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+            domain_size=domain_size,
+            overlap=overlap,
+            cap_strength=cap_strength,
+            chunk_size=chunk_size,
+            rtol=rtol,
+            restart=restart,
+            maxiter=maxiter,
+            reanalyze=reanalyze,
+            is_two_level=is_two_level,
+            n_modes=n_modes,
+            restriction=restriction,
+            two_level_mode=two_level_mode,
+        )
+        prefix = "two_level_iters" if is_two_level else "schwarz_iters"
+        out_path = _device_dir(device) / f"{prefix}_{opt_tag}.png"
         if is_two_level:
-            out_path = _device_dir(device) / (
-                f"two_level_iters_{backend}_r{n_ranks}_{obc_tag}"
-                f"_dom{domain_size}_ov{overlap}_cap{cap_strength}"
-                f"_m{n_modes}_{restriction}_{two_level_mode}_chunk{chunk_size}.png"
-            )
             title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
-                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}"
+                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}, "
+                f"{format_bool_flag('reanalyze', reanalyze)}"
             )
         else:
-            out_path = _device_dir(device) / (
-                f"schwarz_iters_{backend}_r{n_ranks}_{obc_tag}"
-                f"_dom{domain_size}_ov{overlap}_cap{cap_strength}_chunk{chunk_size}.png"
-            )
             title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
-                f"chunk={chunk_size}"
+                f"chunk={chunk_size}, {format_bool_flag('reanalyze', reanalyze)}"
             )
         plot_iteration_sweep(
             group_rows,
@@ -761,35 +1015,62 @@ def generate_plots(
             backend,
             n_ranks,
             low_rank_obc,
+            woodbury_obc,
+            woodbury_cap,
+            woodbury_rhs_chunk_size,
             domain_size,
             overlap,
             partitions,
             chunk_size,
+            rtol,
+            restart,
+            maxiter,
+            reanalyze,
             is_two_level,
             n_modes,
             restriction,
             two_level_mode,
         ) = key
-        obc_tag = "lowrank" if low_rank_obc else "fullobc"
+        obc_tag = format_obc_tag(
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+        )
+        opt_tag = format_schwarz_options_tag(
+            backend=backend,
+            n_ranks=n_ranks,
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+            domain_size=domain_size,
+            overlap=overlap,
+            cap_strength=sorted(rows_by_cap.keys()),
+            chunk_size=chunk_size,
+            rtol=rtol,
+            restart=restart,
+            maxiter=maxiter,
+            reanalyze=reanalyze,
+            is_two_level=is_two_level,
+            n_modes=n_modes,
+            restriction=restriction,
+            two_level_mode=two_level_mode,
+        )
+        prefix = "two_level_timing" if is_two_level else "schwarz_timing"
+        out_path = _device_dir(device) / f"{prefix}_{opt_tag}.png"
         if is_two_level:
-            out_path = _device_dir(device) / (
-                f"two_level_timing_{backend}_r{n_ranks}_{obc_tag}"
-                f"_dom{domain_size}_ov{overlap}"
-                f"_m{n_modes}_{restriction}_{two_level_mode}_chunk{chunk_size}.png"
-            )
             title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
                 f"splits={partitions}, ov={overlap} Å, "
-                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}"
+                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}, "
+                f"{format_bool_flag('reanalyze', reanalyze)}"
             )
         else:
-            out_path = _device_dir(device) / (
-                f"schwarz_timing_{backend}_r{n_ranks}_{obc_tag}"
-                f"_dom{domain_size}_ov{overlap}_chunk{chunk_size}.png"
-            )
             title = (
                 f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
-                f"splits={partitions}, ov={overlap} Å, chunk={chunk_size}"
+                f"splits={partitions}, ov={overlap} Å, chunk={chunk_size}, "
+                f"{format_bool_flag('reanalyze', reanalyze)}"
             )
         plot_timing_comparison(
             rows_by_cap,
@@ -799,7 +1080,13 @@ def generate_plots(
         written.append(out_path)
 
     for device, groups_by_label in schwarz_by_device.items():
-        out_path = _device_dir(device) / f"schwarz_breakdown_{device}.png"
+        device_rows = [r for grp in groups_by_label.values() for r in grp]
+        b_tag = (
+            breakdown_tag
+            if breakdown_tag is not None
+            else _derive_schwarz_breakdown_tag(device_rows)
+        )
+        out_path = _device_dir(device) / f"schwarz_breakdown_{device}_{b_tag}.png"
         plot_schwarz_phase_breakdown(
             groups_by_label,
             title=f"{device} — Schwarz Phase Breakdown",
@@ -819,21 +1106,24 @@ def generate_plots(
             r["n_ranks"],
             r["low_rank_obc"],
             r["matrix_view"],
+            r["reanalyze"],
         )
         direct_groups[d_key].append(r)
-        obc_tag = "lowrank" if r["low_rank_obc"] else "fullobc"
+        obc_tag = format_direct_obc_tag(
+            low_rank_obc=r["low_rank_obc"], reanalyze=r["reanalyze"]
+        )
         cfg_label = (
             f"{r['solver']} ({r['backend']}, r{r['n_ranks']}, "
-            f"{obc_tag}, {r['matrix_view']})"
+            f"{obc_tag}, view-{r['matrix_view']})"
         )
         direct_by_device[r["device"]][cfg_label].append(r)
 
     for d_key, group_rows in direct_groups.items():
-        device, solver, backend, n_ranks, low_rank_obc, matrix_view = d_key
-        obc_tag = "lowrank" if low_rank_obc else "fullobc"
+        device, solver, backend, n_ranks, low_rank_obc, matrix_view, reanalyze = d_key
+        obc_tag = format_direct_obc_tag(low_rank_obc=low_rank_obc, reanalyze=reanalyze)
         out_path = _device_dir(device) / (
             f"direct_phases_{solver}_{backend}_r{n_ranks}"
-            f"_{obc_tag}_{matrix_view}.png"
+            f"_{obc_tag}_view-{matrix_view}.png"
         )
         plot_direct_phases(
             group_rows,
@@ -846,7 +1136,13 @@ def generate_plots(
         written.append(out_path)
 
     for device, groups_by_label in direct_by_device.items():
-        out_path = _device_dir(device) / f"direct_breakdown_{device}.png"
+        device_rows = [r for grp in groups_by_label.values() for r in grp]
+        b_tag = (
+            breakdown_tag
+            if breakdown_tag is not None
+            else _derive_direct_breakdown_tag(device_rows)
+        )
+        out_path = _device_dir(device) / f"direct_breakdown_{device}_{b_tag}.png"
         plot_direct_phase_breakdown(
             groups_by_label,
             title=f"{device} — Direct Solver Phase Breakdown",

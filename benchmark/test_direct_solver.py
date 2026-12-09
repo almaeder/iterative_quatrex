@@ -24,7 +24,7 @@ from common import (
     sync_and_barrier,
 )
 from generate import BenchmarkSystem
-from plot_results import generate_plots
+from plot_results import format_direct_obc_tag, format_sweep_values, generate_plots
 
 from qttools import xp
 from qttools.comm import comm
@@ -263,19 +263,22 @@ def run_benchmark(
         device_out_dir.mkdir(parents=True, exist_ok=True)
     sync_and_barrier(subcomm)
 
-    obc_tag = "lowrank" if system.low_rank_obc else "fullobc"
+    obc_tag = format_direct_obc_tag(
+        low_rank_obc=system.low_rank_obc, reanalyze=reanalyze
+    )
+    resolved_solvers = [_resolve_solver_class(s, subcomm)[0] for s in solvers]
+    run_tag = (
+        f"{format_sweep_values(resolved_solvers)}_{backend}_r{subcomm.size}_{obc_tag}"
+    )
     if csv_path is None:
-        csv_path = (
-            device_out_dir
-            / f"direct_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.csv"
-        )
+        csv_path = device_out_dir / f"direct_{system.name}_{run_tag}.csv"
     else:
         csv_path = Path(csv_path)
 
     profiler = Profiler()
     profiler.set_parameters(
         print_path=device_out_dir
-        / f"direct_solver_benchmark_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.out",
+        / f"direct_solver_benchmark_{system.name}_{run_tag}.out",
     )
 
     energy_list = [float(e) for e in energies]
@@ -428,6 +431,7 @@ def run_benchmark(
                         t_solve=t_solve,
                         t_total=t_total,
                         max_rel_res=max_rel_res,
+                        reanalyze=reanalyze,
                     )
                     append_direct_result_csv(csv_path, row)
 
@@ -457,6 +461,7 @@ def run_benchmark(
             out_dir=device_out_dir / "plots",
             device_filter=system.name,
             include_device_subdir=False,
+            breakdown_tag=run_tag,
         )
         print(f"Wrote {len(written)} plot(s) to {device_out_dir / 'plots'}", flush=True)
 

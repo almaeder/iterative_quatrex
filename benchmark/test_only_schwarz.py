@@ -27,7 +27,7 @@ from common import (
     timed_factorize,
 )
 from generate import BenchmarkSystem
-from plot_results import generate_plots
+from plot_results import format_obc_tag, format_schwarz_options_tag, generate_plots
 
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
 from qttools import xp
@@ -160,26 +160,37 @@ def run_benchmark(
         device_out_dir.mkdir(parents=True, exist_ok=True)
     sync_and_barrier(subcomm)
 
-    if system.low_rank_obc:
-        obc_tag = "lowrank"
-    elif system.woodbury_obc:
-        obc_tag = "woodburyobc"
-    else:
-        obc_tag = "fullobc"
-    if woodbury_cap:
-        obc_tag += "_wcap"
+    obc_tag = format_obc_tag(
+        low_rank_obc=system.low_rank_obc,
+        woodbury_obc=system.woodbury_obc,
+        woodbury_cap=woodbury_cap,
+        woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+    )
+    run_tag = format_schwarz_options_tag(
+        backend=backend,
+        n_ranks=subcomm.size,
+        low_rank_obc=system.low_rank_obc,
+        woodbury_obc=system.woodbury_obc,
+        woodbury_cap=woodbury_cap,
+        woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+        domain_size=[float(d) for d in domain_sizes],
+        overlap=[float(o) for o in overlap_distances],
+        cap_strength=[float(c) for c in cap_strengths],
+        chunk_size=list(chunk_sizes),
+        rtol=rtol,
+        restart=restart,
+        maxiter=maxiter,
+        reanalyze=reanalyze,
+    )
     if csv_path is None:
-        csv_path = (
-            device_out_dir
-            / f"schwarz_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.csv"
-        )
+        csv_path = device_out_dir / f"schwarz_{system.name}_{run_tag}.csv"
     else:
         csv_path = Path(csv_path)
 
     profiler = Profiler()
     profiler.set_parameters(
         print_path=device_out_dir
-        / f"only_schwarz_benchmark_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.out",
+        / f"only_schwarz_benchmark_{system.name}_{run_tag}.out",
     )
 
     # Build and verify all (overlap, domain_size) partitions and redistributors once.
@@ -435,6 +446,15 @@ def run_benchmark(
                                     t_solve=res.t_solve,
                                     woodbury_obc=system.woodbury_obc,
                                     woodbury_cap=woodbury_cap,
+                                    woodbury_rhs_chunk_size=(
+                                        "None"
+                                        if woodbury_rhs_chunk_size is None
+                                        else str(woodbury_rhs_chunk_size)
+                                    ),
+                                    rtol=rtol,
+                                    restart=restart,
+                                    maxiter=maxiter,
+                                    reanalyze=reanalyze,
                                 )
                                 append_result_csv(csv_path, row)
 
@@ -473,6 +493,7 @@ def run_benchmark(
             out_dir=device_out_dir / "plots",
             device_filter=system.name,
             include_device_subdir=False,
+            breakdown_tag=run_tag,
         )
         print(f"Wrote {len(written)} plot(s) to {device_out_dir / 'plots'}", flush=True)
 

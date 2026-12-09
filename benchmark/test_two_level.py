@@ -28,7 +28,7 @@ from common import (
     timed_factorize,
 )
 from generate import BenchmarkSystem
-from plot_results import generate_plots
+from plot_results import format_obc_tag, format_schwarz_options_tag, generate_plots
 
 from qtmg.basis import (
     BasisBuilder,
@@ -205,19 +205,32 @@ def run_benchmark(
         device_out_dir.mkdir(parents=True, exist_ok=True)
     sync_and_barrier(subcomm)
 
-    obc_tag = "lowrank" if system.low_rank_obc else "fullobc"
+    obc_tag = format_obc_tag(low_rank_obc=system.low_rank_obc)
+    run_tag = format_schwarz_options_tag(
+        backend=backend,
+        n_ranks=subcomm.size,
+        low_rank_obc=system.low_rank_obc,
+        domain_size=[float(d) for d in domain_sizes],
+        overlap=[float(o) for o in overlap_distances],
+        cap_strength=[float(c) for c in cap_strengths],
+        chunk_size=list(chunk_sizes),
+        rtol=rtol,
+        restart=restart,
+        maxiter=maxiter,
+        reanalyze=reanalyze,
+        is_two_level=True,
+        n_modes=[int(m) for m in n_modes_list],
+        restriction=list(restrictions),
+        two_level_mode=list(two_level_modes),
+    )
     if csv_path is None:
-        csv_path = (
-            device_out_dir
-            / f"two_level_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.csv"
-        )
+        csv_path = device_out_dir / f"two_level_{system.name}_{run_tag}.csv"
     else:
         csv_path = Path(csv_path)
 
     profiler = Profiler()
     profiler.set_parameters(
-        print_path=device_out_dir
-        / f"two_level_benchmark_{system.name}_{backend}_r{subcomm.size}_{obc_tag}.out",
+        print_path=device_out_dir / f"two_level_benchmark_{system.name}_{run_tag}.out",
     )
 
     wf_solver_factory = (
@@ -553,6 +566,10 @@ def run_benchmark(
                                                     t_factorize=res.t_factorize,
                                                     t_pre=res.t_pre,
                                                     t_solve=res.t_solve,
+                                                    rtol=rtol,
+                                                    restart=restart,
+                                                    maxiter=maxiter,
+                                                    reanalyze=reanalyze,
                                                 )
                                                 append_two_level_result_csv(
                                                     csv_path, row
@@ -602,6 +619,7 @@ def run_benchmark(
             out_dir=device_out_dir / "plots",
             device_filter=system.name,
             include_device_subdir=False,
+            breakdown_tag=run_tag,
         )
         print(f"Wrote {len(written)} plot(s) to {device_out_dir / 'plots'}", flush=True)
 
