@@ -362,6 +362,9 @@ def run_benchmark(
                                     chunk_size=chunk_sizes[0],
                                     t_pre=0.0,
                                     t_assemble=0.0,
+                                    recover_system=(
+                                        system if system.low_rank_obc else None
+                                    ),
                                 )
                             free_mempool()
                             sync_and_barrier(subcomm)
@@ -543,6 +546,9 @@ def run_benchmark(
                                     t_factorize=t_factorize,
                                     reanalyzed=did_analyze,
                                     t_assemble=t_assemble,
+                                    recover_system=(
+                                        system if system.low_rank_obc else None
+                                    ),
                                     profiler=profiler,
                                     log_memory=log_memory and sample_idx == 0,
                                     track_memory=track_memory,
@@ -552,31 +558,37 @@ def run_benchmark(
                                     an_pool_ranks,
                                     fac_pool_ranks,
                                     res.mem_solve_peak_per_rank,
+                                    res.mem_woodbury_recover_peak_per_rank,
                                 )
                                 peak_dev_per_rank = elementwise_max_ranks(
                                     an_dev_ranks,
                                     fac_dev_ranks,
                                     res.mem_solve_device_peak_per_rank,
+                                    res.mem_woodbury_recover_device_peak_per_rank,
                                 )
                                 peak_pool_max = max(
                                     an_peak_max,
                                     fac_peak_max,
                                     res.mem_solve_peak_max,
+                                    res.mem_woodbury_recover_peak_max,
                                 )
                                 peak_pool_sum = max(
                                     an_peak_sum,
                                     fac_peak_sum,
                                     res.mem_solve_peak_sum,
+                                    res.mem_woodbury_recover_peak_sum,
                                 )
                                 peak_dev_max = max(
                                     an_dev_max,
                                     fac_dev_max,
                                     res.mem_solve_device_peak_max,
+                                    res.mem_woodbury_recover_device_peak_max,
                                 )
                                 peak_dev_sum = max(
                                     an_dev_sum,
                                     fac_dev_sum,
                                     res.mem_solve_device_peak_sum,
+                                    res.mem_woodbury_recover_device_peak_sum,
                                 )
 
                                 row = BenchmarkRow(
@@ -612,6 +624,7 @@ def run_benchmark(
                                     t_factorize=res.t_factorize,
                                     t_pre=res.t_pre,
                                     t_solve=res.t_solve,
+                                    t_woodbury=res.t_woodbury,
                                     woodbury_obc=system.woodbury_obc,
                                     woodbury_cap=woodbury_cap,
                                     woodbury_rhs_chunk_size=(
@@ -660,6 +673,11 @@ def run_benchmark(
                                     mem_gmres_peak_gib=bytes_to_gib(
                                         res.mem_solve_peak_max
                                     ),
+                                    mem_woodbury_recover_peak_gib=(
+                                        bytes_to_gib(res.mem_woodbury_recover_peak_max)
+                                        if system.low_rank_obc
+                                        else float("nan")
+                                    ),
                                     mem_gmres_v_basis_alloc_gib=bytes_to_gib(
                                         res.mem_gmres_v_basis_alloc_max
                                     ),
@@ -699,6 +717,11 @@ def run_benchmark(
                                         if lu_nnz_global > 0
                                         else ""
                                     )
+                                    wb_str = (
+                                        f", woodbury={res.t_woodbury:.2f}s"
+                                        if system.low_rank_obc
+                                        else ""
+                                    )
                                     print(
                                         f"[{system.name} | {backend} r={subcomm.size} "
                                         f"obc={obc_tag}] E={res.energy:.3f} eV{sample_str} | "
@@ -714,7 +737,7 @@ def run_benchmark(
                                         f"(asm={res.t_assemble:.2f}s, "
                                         f"analyze={res.t_analyze:.2f}s, "
                                         f"fact={res.t_factorize:.2f}s, "
-                                        f"solve={res.t_solve:.2f}s) | "
+                                        f"solve={res.t_solve:.2f}s{wb_str}) | "
                                         f"peak_pool={bytes_to_gib(peak_pool_max):.2f}GiB/GPU "
                                         f"({bytes_to_gib(peak_pool_sum):.2f}GiB sum, "
                                         f"gmres_sub={bytes_to_gib(res.mem_gmres_subspace_max):.2f}GiB)",

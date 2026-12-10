@@ -22,6 +22,7 @@ from common import (
     max_time_across_ranks,
     print_memory_usage,
     sync_and_barrier,
+    timed_woodbury_recover,
 )
 from generate import BenchmarkSystem
 from memory_tracker import (
@@ -356,6 +357,11 @@ def run_benchmark(
                             w_solver.analyze(a_sp)
                             w_solver.factorize(a_sp)
                             w_phi = w_solver.solve(rhs)
+                            if system.low_rank_obc:
+                                w_phi_full = system.recover_full_rank_wavefunction(
+                                    w_phi
+                                )
+                                del w_phi_full
                             del w_phi
                         free_mempool()
                         sync_and_barrier(subcomm)
@@ -499,23 +505,53 @@ def run_benchmark(
                     sol_pool_ranks = mem_sol.stats.pool_peak_per_rank
                     sol_dev_ranks = mem_sol.stats.device_peak_per_rank
 
-                    peak_pool_per_rank = elementwise_max_ranks(
-                        an_pool_ranks, fac_pool_ranks, sol_pool_ranks
-                    )
-                    peak_dev_per_rank = elementwise_max_ranks(
-                        an_dev_ranks, fac_dev_ranks, sol_dev_ranks
-                    )
-                    peak_pool_max = max(an_peak_max, fac_peak_max, sol_peak_max)
-                    peak_pool_sum = max(an_peak_sum, fac_peak_sum, sol_peak_sum)
-                    peak_dev_max = max(an_dev_max, fac_dev_max, sol_dev_max)
-                    peak_dev_sum = max(an_dev_sum, fac_dev_sum, sol_dev_sum)
-
-                    t_total = t_analyze + t_factorize + t_solve
-
                     if check_residual:
                         max_rel_res = _compute_max_rel_res(a_mat, phi, rhs, subcomm)
                     else:
                         max_rel_res = float("nan")
+
+                    # Phase 4: Low-rank OBC Woodbury wavefunction recovery.
+                    if system.low_rank_obc:
+                        phi_full, t_woodbury, wb_mem = timed_woodbury_recover(
+                            system,
+                            phi,
+                            subcomm=subcomm,
+                            profiler=profiler,
+                            label=f"direct woodbury ({solver_label}), energy={energy}",
+                            track_memory=track_memory,
+                        )
+                        wb_peak_max = wb_mem.pool_peak_max
+                        wb_peak_sum = wb_mem.pool_peak_sum
+                        wb_dev_max = wb_mem.device_peak_max
+                        wb_dev_sum = wb_mem.device_peak_sum
+                        wb_pool_ranks = wb_mem.pool_peak_per_rank
+                        wb_dev_ranks = wb_mem.device_peak_per_rank
+                        del phi_full
+                    else:
+                        t_woodbury = 0.0
+                        wb_peak_max = 0
+                        wb_peak_sum = 0
+                        wb_dev_max = 0
+                        wb_dev_sum = 0
+                        wb_pool_ranks = [0] * subcomm.size
+                        wb_dev_ranks = [0] * subcomm.size
+
+                    peak_pool_per_rank = elementwise_max_ranks(
+                        an_pool_ranks, fac_pool_ranks, sol_pool_ranks, wb_pool_ranks
+                    )
+                    peak_dev_per_rank = elementwise_max_ranks(
+                        an_dev_ranks, fac_dev_ranks, sol_dev_ranks, wb_dev_ranks
+                    )
+                    peak_pool_max = max(
+                        an_peak_max, fac_peak_max, sol_peak_max, wb_peak_max
+                    )
+                    peak_pool_sum = max(
+                        an_peak_sum, fac_peak_sum, sol_peak_sum, wb_peak_sum
+                    )
+                    peak_dev_max = max(an_dev_max, fac_dev_max, sol_dev_max, wb_dev_max)
+                    peak_dev_sum = max(an_dev_sum, fac_dev_sum, sol_dev_sum, wb_dev_sum)
+
+                    t_total = t_analyze + t_factorize + t_solve + t_woodbury
 
                     rhs_cols = int(rhs.shape[1])
 
@@ -541,6 +577,7 @@ def run_benchmark(
                         t_solve=t_solve,
                         t_total=t_total,
                         max_rel_res=max_rel_res,
+                        t_woodbury=t_woodbury,
                         reanalyze=reanalyze,
                         matrix_is_complex=bool(fact_info.get("is_complex", False)),
                         nnz_global=nnz_global,
@@ -566,6 +603,11 @@ def run_benchmark(
                             else float("nan")
                         ),
                         mem_solve_peak_gib=bytes_to_gib(sol_peak_max),
+                        mem_woodbury_recover_peak_gib=(
+                            bytes_to_gib(wb_peak_max)
+                            if system.low_rank_obc
+                            else float("nan")
+                        ),
                         mem_peak_pool_max_gib=bytes_to_gib(peak_pool_max),
                         mem_peak_pool_sum_gib=bytes_to_gib(peak_pool_sum),
                         mem_peak_device_max_gib=bytes_to_gib(peak_dev_max),
@@ -585,6 +627,11 @@ def run_benchmark(
                             if lu_nnz_global > 0
                             else ""
                         )
+                        wb_str = (
+                            f"woodbury={t_woodbury:.3f}s, "
+                            if system.low_rank_obc
+                            else ""
+                        )
                         print(
                             f"[{system.name} | {solver_label} {backend} "
                             f"r={subcomm.size} obc={obc_tag} view={matrix_view}] "
@@ -594,6 +641,7 @@ def run_benchmark(
                             f"analyze={t_analyze:.3f}s, "
                             f"fact={t_factorize:.3f}s, "
                             f"solve={t_solve:.3f}s, "
+                            f"{wb_str}"
                             f"total={t_total:.3f}s | "
                             f"peak_pool={bytes_to_gib(peak_pool_max):.2f}GiB/GPU "
                             f"({bytes_to_gib(peak_pool_sum):.2f}GiB sum)",

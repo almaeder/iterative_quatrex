@@ -758,7 +758,7 @@ class QTBM(TransportSolver):
                 [eig_reflected[contact.name] for contact in self.device.contacts]
             )
 
-            if self.system_matrix_is_real:
+            if self.system_matrix_is_real and not xp.iscomplexobj(phi):
                 phi = xp.ascontiguousarray(phi)
                 phi = phi.view(xp.complex128)
                 phi = xp.asfortranarray(phi)

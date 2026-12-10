@@ -90,6 +90,7 @@ class BenchmarkSystem:
         self.device = device
         self.qtbm = qtbm
         self._woodbury_obc = bool(woodbury_obc)
+        self._current_obc_results: dict | None = None
         self.transport_direction = "abc".index(config.device.transport_direction)
         self.lattice_vectors = expand_lattice(device, config)
         self.periodic = read_periodicity(config)
@@ -347,6 +348,26 @@ class BenchmarkSystem:
         )
         return obc_update, rhs
 
+    def recover_full_rank_wavefunction(self, phi: NDArray) -> NDArray:
+        """Recovers the full-rank wavefunction from a low-rank OBC bare-system solution.
+
+        Must be called inside an active ``assemble_energy()`` context when
+        ``self.low_rank_obc`` is ``True``. Delegates directly to
+        ``QTBM._recover_full_rank_wavefunction``.
+        """
+        if not self.low_rank_obc:
+            raise RuntimeError(
+                "recover_full_rank_wavefunction is only valid when low_rank_obc=True."
+            )
+        if self._current_obc_results is None:
+            raise RuntimeError(
+                "recover_full_rank_wavefunction must be called inside "
+                "assemble_energy()."
+            )
+        return self.qtbm._recover_full_rank_wavefunction(
+            phi, self._current_obc_results, energy_ind=0
+        )
+
     @contextmanager
     def assemble_energy(
         self,
@@ -389,6 +410,8 @@ class BenchmarkSystem:
                 )
                 if obc_result is not None:
                     obc_results[contact] = obc_result
+
+            self._current_obc_results = obc_results
 
             if self._woodbury_obc:
                 obc_update, rhs = self._assemble_woodbury_obc(obc_results, energy_ind=0)
@@ -445,6 +468,7 @@ class BenchmarkSystem:
                 bare_expanded = None
                 yield self.qtbm.bare_system_matrix, rhs
         finally:
+            self._current_obc_results = None
             if bare_expanded is not None:
                 del bare_expanded
             self.qtbm.bare_system_matrix.free_data()

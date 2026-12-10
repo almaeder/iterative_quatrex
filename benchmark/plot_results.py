@@ -307,6 +307,7 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "t_factorize": t_factorize,
         "t_pre": t_pre,
         "t_solve": float(raw["t_solve"]),
+        "t_woodbury": _opt_float(raw, "t_woodbury", default=0.0),
         "woodbury_obc": raw.get("woodbury_obc", "").strip().lower() == "true",
         "woodbury_cap": raw.get("woodbury_cap", "").strip().lower() == "true",
         "woodbury_rhs_chunk_size": (
@@ -379,6 +380,7 @@ def _parse_direct_row(raw: dict[str, str]) -> dict:
         "t_analyze": float(raw["t_analyze"]),
         "t_factorize": float(raw["t_factorize"]),
         "t_solve": float(raw["t_solve"]),
+        "t_woodbury": _opt_float(raw, "t_woodbury", default=0.0),
         "t_total": float(raw["t_total"]),
         "max_rel_res": float(raw["max_rel_res"]),
         "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
@@ -590,6 +592,11 @@ def plot_timing_comparison(
     has_split = any(
         r["has_split_pre"] for cap_rows in rows_by_cap.values() for r in cap_rows
     )
+    has_woodbury = any(
+        r["low_rank_obc"] or r.get("t_woodbury", 0.0) > 0.0
+        for cap_rows in rows_by_cap.values()
+        for r in cap_rows
+    )
 
     rhs_series: list[tuple[float, list[float], list[int]]] = []
     for cap, cap_rows in sorted(rows_by_cap.items()):
@@ -600,7 +607,10 @@ def plot_timing_comparison(
     rhs_varies_by_cap = len({(tuple(es), tuple(rc)) for _, es, rc in rhs_series}) > 1
 
     if has_split:
-        fig, axes = plt.subplots(4, 1, sharex=True, figsize=(8.5, 9.5))
+        n_rows = 5 if has_woodbury else 4
+        fig, axes = plt.subplots(
+            n_rows, 1, sharex=True, figsize=(8.5, 11.5 if has_woodbury else 9.5)
+        )
         for idx, (cap, cap_rows) in enumerate(sorted(rows_by_cap.items())):
             color = f"C{idx % 10}"
             energies, by_energy = _aggregate_by_energy(cap_rows)
@@ -637,6 +647,18 @@ def plot_timing_comparison(
                 marker="^",
                 label=lbl,
             )
+            if has_woodbury:
+                wb_samples = [
+                    [r.get("t_woodbury", 0.0) for r in by_energy[e]] for e in energies
+                ]
+                _plot_series_with_samples(
+                    axes[3],
+                    energies,
+                    wb_samples,
+                    color=color,
+                    marker="v",
+                    label=lbl,
+                )
 
         axes[0].set_ylabel("Analyze time (s)")
         axes[0].set_ylim(bottom=0)
@@ -653,9 +675,19 @@ def plot_timing_comparison(
         axes[2].grid()
         axes[2].legend()
 
-        rhs_ax = axes[3]
+        if has_woodbury:
+            axes[3].set_ylabel("Woodbury time (s)")
+            axes[3].set_ylim(bottom=0)
+            axes[3].grid()
+            axes[3].legend()
+            rhs_ax = axes[4]
+        else:
+            rhs_ax = axes[3]
     else:
-        fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8.5, 7.5))
+        n_rows = 4 if has_woodbury else 3
+        fig, axes = plt.subplots(
+            n_rows, 1, sharex=True, figsize=(8.5, 9.5 if has_woodbury else 7.5)
+        )
         for idx, (cap, cap_rows) in enumerate(sorted(rows_by_cap.items())):
             color = f"C{idx % 10}"
             energies, by_energy = _aggregate_by_energy(cap_rows)
@@ -668,6 +700,13 @@ def plot_timing_comparison(
             _plot_series_with_samples(
                 axes[1], energies, sol_samples, color=color, marker="o", label=lbl
             )
+            if has_woodbury:
+                wb_samples = [
+                    [r.get("t_woodbury", 0.0) for r in by_energy[e]] for e in energies
+                ]
+                _plot_series_with_samples(
+                    axes[2], energies, wb_samples, color=color, marker="v", label=lbl
+                )
 
         axes[0].set_ylabel("Preprocess time (s)")
         axes[0].set_ylim(bottom=0)
@@ -679,7 +718,14 @@ def plot_timing_comparison(
         axes[1].grid()
         axes[1].legend()
 
-        rhs_ax = axes[2]
+        if has_woodbury:
+            axes[2].set_ylabel("Woodbury time (s)")
+            axes[2].set_ylim(bottom=0)
+            axes[2].grid()
+            axes[2].legend()
+            rhs_ax = axes[3]
+        else:
+            rhs_ax = axes[2]
 
     if rhs_varies_by_cap:
         for idx, (cap, energies, rhs_cols) in enumerate(rhs_series):
@@ -723,9 +769,11 @@ def plot_schwarz_phase_breakdown(
     tot_an = np.zeros(len(labels), dtype=float)
     tot_fac = np.zeros(len(labels), dtype=float)
     tot_sol = np.zeros(len(labels), dtype=float)
+    tot_wb = np.zeros(len(labels), dtype=float)
     mean_an = np.zeros(len(labels), dtype=float)
     mean_fac = np.zeros(len(labels), dtype=float)
     mean_sol = np.zeros(len(labels), dtype=float)
+    mean_wb = np.zeros(len(labels), dtype=float)
 
     for idx, label in enumerate(labels):
         energies, by_energy = _aggregate_by_energy(groups_by_label[label])
@@ -736,6 +784,10 @@ def plot_schwarz_phase_breakdown(
             float(np.mean([r["t_factorize"] for r in by_energy[e]])) for e in energies
         ]
         e_sol = [float(np.mean([r["t_solve"] for r in by_energy[e]])) for e in energies]
+        e_wb = [
+            float(np.mean([r.get("t_woodbury", 0.0) for r in by_energy[e]]))
+            for e in energies
+        ]
         analyzed_an = [
             float(np.mean([r["t_analyze"] for r in by_energy[e] if r["reanalyzed"]]))
             for e in energies
@@ -745,25 +797,36 @@ def plot_schwarz_phase_breakdown(
         tot_an[idx] = float(np.sum(e_an))
         tot_fac[idx] = float(np.sum(e_fac))
         tot_sol[idx] = float(np.sum(e_sol))
+        tot_wb[idx] = float(np.sum(e_wb))
         mean_an[idx] = float(np.mean(analyzed_an)) if analyzed_an else 0.0
         mean_fac[idx] = float(np.mean(e_fac)) if e_fac else 0.0
         mean_sol[idx] = float(np.mean(e_sol)) if e_sol else 0.0
+        mean_wb[idx] = float(np.mean(e_wb)) if e_wb else 0.0
 
     width = min(0.6, 0.8 / max(1, len(labels) / 3))
     fig, axes = plt.subplots(1, 2, figsize=(max(9.0, 2.2 * len(labels) + 4.0), 5.0))
 
-    for ax, (an, fac, sol), subtitle in (
-        (axes[0], (tot_an, tot_fac, tot_sol), "Total across energies"),
+    for ax, (an, fac, sol, wb), subtitle in (
+        (axes[0], (tot_an, tot_fac, tot_sol, tot_wb), "Total across energies"),
         (
             axes[1],
-            (mean_an, mean_fac, mean_sol),
+            (mean_an, mean_fac, mean_sol, mean_wb),
             "Mean per phase (analyzed / energy)",
         ),
     ):
         ax.bar(x, an, width=width, label="Analyze", color="C0")
         ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
         ax.bar(x, sol, width=width, bottom=an + fac, label="GMRES Solve", color="C2")
-        totals = an + fac + sol
+        if np.any(wb > 0.0):
+            ax.bar(
+                x,
+                wb,
+                width=width,
+                bottom=an + fac + sol,
+                label="Woodbury",
+                color="C4",
+            )
+        totals = an + fac + sol + wb
         for xi, tot in zip(x, totals):
             ax.text(
                 xi,
@@ -803,10 +866,17 @@ def plot_direct_phases(
     t_analyze = [r["t_analyze"] for r in group_rows]
     t_factorize = [r["t_factorize"] for r in group_rows]
     t_solve = [r["t_solve"] for r in group_rows]
+    t_woodbury = [r.get("t_woodbury", 0.0) for r in group_rows]
     rhs_cols = [r["rhs_cols"] for r in group_rows]
     reanalyzed = [r["reanalyzed"] for r in group_rows]
+    has_woodbury = any(
+        r["low_rank_obc"] or r.get("t_woodbury", 0.0) > 0.0 for r in group_rows
+    )
 
-    fig, axes = plt.subplots(4, 1, sharex=True, figsize=(8.5, 9.5))
+    n_rows = 5 if has_woodbury else 4
+    fig, axes = plt.subplots(
+        n_rows, 1, sharex=True, figsize=(8.5, 11.5 if has_woodbury else 9.5)
+    )
 
     axes[0].plot(energies, t_analyze, linestyle="--", color="C0", alpha=0.5)
     an_e = [e for e, flag in zip(energies, reanalyzed) if flag]
@@ -841,11 +911,20 @@ def plot_direct_phases(
     axes[2].set_ylim(bottom=0)
     axes[2].grid()
 
-    axes[3].plot(energies, rhs_cols, marker="d", color="C3")
-    axes[3].set_xlabel("Energy (eV)")
-    axes[3].set_ylabel("RHS columns")
-    axes[3].set_ylim(bottom=0)
-    axes[3].grid()
+    if has_woodbury:
+        axes[3].plot(energies, t_woodbury, marker="v", color="C4")
+        axes[3].set_ylabel("Woodbury time (s)")
+        axes[3].set_ylim(bottom=0)
+        axes[3].grid()
+        rhs_ax = axes[4]
+    else:
+        rhs_ax = axes[3]
+
+    rhs_ax.plot(energies, rhs_cols, marker="d", color="C3")
+    rhs_ax.set_xlabel("Energy (eV)")
+    rhs_ax.set_ylabel("RHS columns")
+    rhs_ax.set_ylim(bottom=0)
+    rhs_ax.grid()
 
     fig.suptitle(title)
     fig.tight_layout()
@@ -876,6 +955,10 @@ def plot_direct_phase_breakdown(
     tot_sol = np.array(
         [sum(r["t_solve"] for r in groups_by_label[k]) for k in labels], dtype=float
     )
+    tot_wb = np.array(
+        [sum(r.get("t_woodbury", 0.0) for r in groups_by_label[k]) for k in labels],
+        dtype=float,
+    )
 
     mean_an = np.array(
         [
@@ -900,22 +983,38 @@ def plot_direct_phase_breakdown(
         [float(np.mean([r["t_solve"] for r in groups_by_label[k]])) for k in labels],
         dtype=float,
     )
+    mean_wb = np.array(
+        [
+            float(np.mean([r.get("t_woodbury", 0.0) for r in groups_by_label[k]]))
+            for k in labels
+        ],
+        dtype=float,
+    )
 
     width = min(0.6, 0.8 / max(1, len(labels) / 3))
     fig, axes = plt.subplots(1, 2, figsize=(max(9.0, 2.2 * len(labels) + 4.0), 5.0))
 
-    for ax, (an, fac, sol), subtitle in (
-        (axes[0], (tot_an, tot_fac, tot_sol), "Total across energies"),
+    for ax, (an, fac, sol, wb), subtitle in (
+        (axes[0], (tot_an, tot_fac, tot_sol, tot_wb), "Total across energies"),
         (
             axes[1],
-            (mean_an, mean_fac, mean_sol),
+            (mean_an, mean_fac, mean_sol, mean_wb),
             "Mean per phase (analyzed / energy)",
         ),
     ):
         ax.bar(x, an, width=width, label="Analyze", color="C0")
         ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
         ax.bar(x, sol, width=width, bottom=an + fac, label="Solve", color="C2")
-        totals = an + fac + sol
+        if np.any(wb > 0.0):
+            ax.bar(
+                x,
+                wb,
+                width=width,
+                bottom=an + fac + sol,
+                label="Woodbury",
+                color="C4",
+            )
+        totals = an + fac + sol + wb
         for xi, tot in zip(x, totals):
             ax.text(
                 xi,

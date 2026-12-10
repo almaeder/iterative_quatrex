@@ -40,6 +40,7 @@ from generate import (  # noqa: E402, F401
 )
 from memory_tracker import (  # noqa: E402
     GMRESMemoryEstimate,
+    PhaseMemoryStats,
     estimate_gmres_memory,
     reduce_max_sum_int,
     track_phase_memory,
@@ -175,6 +176,7 @@ class SolveResult:
     t_assemble: float
     t_pre: float
     t_solve: float
+    t_woodbury: float = 0.0
     t_analyze: float = 0.0
     t_factorize: float = 0.0
     reanalyzed: bool = False
@@ -183,6 +185,10 @@ class SolveResult:
     mem_solve_after_max: int = 0
     mem_solve_device_peak_max: int = 0
     mem_solve_device_peak_sum: int = 0
+    mem_woodbury_recover_peak_max: int = 0
+    mem_woodbury_recover_peak_sum: int = 0
+    mem_woodbury_recover_device_peak_max: int = 0
+    mem_woodbury_recover_device_peak_sum: int = 0
     mem_gmres_v_basis_alloc_max: int = 0
     mem_gmres_v_basis_used_max: int = 0
     mem_gmres_hessenberg_max: int = 0
@@ -192,6 +198,8 @@ class SolveResult:
     gmres_estimate: GMRESMemoryEstimate | None = None
     mem_solve_peak_per_rank: list[int] = field(default_factory=list)
     mem_solve_device_peak_per_rank: list[int] = field(default_factory=list)
+    mem_woodbury_recover_peak_per_rank: list[int] = field(default_factory=list)
+    mem_woodbury_recover_device_peak_per_rank: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -224,6 +232,7 @@ class BenchmarkRow:
     t_factorize: float
     t_pre: float
     t_solve: float
+    t_woodbury: float = 0.0
     woodbury_obc: bool = False
     woodbury_cap: bool = False
     woodbury_rhs_chunk_size: str = "None"
@@ -256,6 +265,7 @@ class BenchmarkRow:
     mem_cudss_perm_est_gib: float = float("nan")
     mem_woodbury_gib: float = float("nan")
     mem_gmres_peak_gib: float = float("nan")
+    mem_woodbury_recover_peak_gib: float = float("nan")
     mem_gmres_v_basis_alloc_gib: float = float("nan")
     mem_gmres_v_basis_used_gib: float = float("nan")
     mem_gmres_subspace_gib: float = float("nan")
@@ -308,6 +318,7 @@ class TwoLevelBenchmarkRow:
     t_factorize: float
     t_pre: float
     t_solve: float
+    t_woodbury: float = 0.0
     woodbury_obc: bool = False
     woodbury_cap: bool = False
     woodbury_rhs_chunk_size: str = "None"
@@ -343,6 +354,7 @@ class DirectBenchmarkRow:
     t_solve: float
     t_total: float
     max_rel_res: float
+    t_woodbury: float = 0.0
     reanalyze: bool = False
     # Factorization annotations
     matrix_is_complex: bool = False
@@ -362,6 +374,7 @@ class DirectBenchmarkRow:
     mem_cudss_perm_est_gib: float = float("nan")
     mem_cudss_peak_est_gib: float = float("nan")
     mem_solve_peak_gib: float = float("nan")
+    mem_woodbury_recover_peak_gib: float = float("nan")
     mem_peak_pool_max_gib: float = float("nan")
     mem_peak_pool_sum_gib: float = float("nan")
     mem_peak_device_max_gib: float = float("nan")
@@ -549,6 +562,30 @@ def timed_preprocess(
     return max_time_across_ranks(time.perf_counter() - t0, subcomm)
 
 
+def timed_woodbury_recover(
+    system: BenchmarkSystem,
+    phi: NDArray,
+    *,
+    subcomm: _SubCommunicator | None = None,
+    profiler: Profiler | None = None,
+    label: str = "woodbury_recover",
+    track_memory: bool = True,
+) -> tuple[NDArray, float, PhaseMemoryStats]:
+    """Times low-rank OBC Woodbury wavefunction recovery with GPU sync and MPI barrier."""
+    sync_and_barrier(subcomm)
+    t0 = time.perf_counter()
+    with track_phase_memory(subcomm, enable_hook=track_memory) as mem_wb:
+        if profiler is not None:
+            with profiler.profile_range(label, level="default", comm=subcomm):
+                phi_full = system.recover_full_rank_wavefunction(phi)
+        else:
+            phi_full = system.recover_full_rank_wavefunction(phi)
+    sync_and_barrier(subcomm)
+    t_woodbury = max_time_across_ranks(time.perf_counter() - t0, subcomm)
+    assert mem_wb.stats is not None
+    return phi_full, t_woodbury, mem_wb.stats
+
+
 def solve_energy_point(
     a_mat: Any,
     rhs: NDArray,
@@ -566,6 +603,7 @@ def solve_energy_point(
     t_factorize: float = 0.0,
     reanalyzed: bool = False,
     t_assemble: float = 0.0,
+    recover_system: BenchmarkSystem | None = None,
     profiler: Profiler | None = None,
     log_memory: bool = False,
     track_memory: bool = True,
@@ -574,7 +612,9 @@ def solve_energy_point(
 
     Assumes ``precond`` has already been factorized (via ``analyze`` +
     ``factorize`` or ``preprocess``) so that a single factorization can be
-    reused across multiple ``chunk_size`` runs.
+    reused across multiple ``chunk_size`` runs. When ``recover_system`` is
+    provided and ``recover_system.low_rank_obc`` is ``True``, also runs and
+    times the final Woodbury wavefunction recovery step matching ``QTBM``.
     """
     sync_and_barrier(subcomm)
     t1 = time.perf_counter()
@@ -583,7 +623,7 @@ def solve_energy_point(
             with profiler.profile_range(
                 f"gmres_solve, energy={energy}", level="default", comm=subcomm
             ):
-                _, info, history, col_residuals = gmres(
+                phi, info, history, col_residuals = gmres(
                     a_mat,
                     rhs,
                     rtol=rtol,
@@ -596,7 +636,7 @@ def solve_energy_point(
                     comm=subcomm,
                 )
         else:
-            _, info, history, col_residuals = gmres(
+            phi, info, history, col_residuals = gmres(
                 a_mat,
                 rhs,
                 rtol=rtol,
@@ -677,6 +717,35 @@ def solve_energy_point(
     del history, col_residuals
     free_mempool()
 
+    if recover_system is not None and recover_system.low_rank_obc:
+        phi_full, t_woodbury, wb_stats = timed_woodbury_recover(
+            recover_system,
+            phi,
+            subcomm=subcomm,
+            profiler=profiler,
+            label=f"woodbury_recover, energy={energy}",
+            track_memory=track_memory,
+        )
+        wb_peak_max = wb_stats.pool_peak_max
+        wb_peak_sum = wb_stats.pool_peak_sum
+        wb_dev_max = wb_stats.device_peak_max
+        wb_dev_sum = wb_stats.device_peak_sum
+        wb_pool_ranks = wb_stats.pool_peak_per_rank
+        wb_dev_ranks = wb_stats.device_peak_per_rank
+        del phi_full
+    else:
+        t_woodbury = 0.0
+        n_ranks = subcomm.size if subcomm is not None else 1
+        wb_peak_max = 0
+        wb_peak_sum = 0
+        wb_dev_max = 0
+        wb_dev_sum = 0
+        wb_pool_ranks = [0] * n_ranks
+        wb_dev_ranks = [0] * n_ranks
+
+    del phi
+    free_mempool()
+
     resolved_t_pre = (
         float(t_analyze) + float(t_factorize) if t_pre is None else float(t_pre)
     )
@@ -691,6 +760,7 @@ def solve_energy_point(
         t_assemble=float(t_assemble),
         t_pre=resolved_t_pre,
         t_solve=float(t_solve),
+        t_woodbury=float(t_woodbury),
         t_analyze=float(t_analyze),
         t_factorize=float(t_factorize),
         reanalyzed=bool(reanalyzed),
@@ -699,6 +769,10 @@ def solve_energy_point(
         mem_solve_after_max=solve_stats.after.pool_used_max,
         mem_solve_device_peak_max=solve_stats.device_peak_max,
         mem_solve_device_peak_sum=solve_stats.device_peak_sum,
+        mem_woodbury_recover_peak_max=wb_peak_max,
+        mem_woodbury_recover_peak_sum=wb_peak_sum,
+        mem_woodbury_recover_device_peak_max=wb_dev_max,
+        mem_woodbury_recover_device_peak_sum=wb_dev_sum,
         mem_gmres_v_basis_alloc_max=v_alloc_max,
         mem_gmres_v_basis_used_max=v_used_max,
         mem_gmres_hessenberg_max=hess_max,
@@ -708,4 +782,6 @@ def solve_energy_point(
         gmres_estimate=gmres_est_max,
         mem_solve_peak_per_rank=solve_stats.pool_peak_per_rank,
         mem_solve_device_peak_per_rank=solve_stats.device_peak_per_rank,
+        mem_woodbury_recover_peak_per_rank=wb_pool_ranks,
+        mem_woodbury_recover_device_peak_per_rank=wb_dev_ranks,
     )

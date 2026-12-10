@@ -386,6 +386,9 @@ def run_benchmark(
                                     chunk_size=chunk_sizes[0],
                                     t_pre=0.0,
                                     t_assemble=0.0,
+                                    recover_system=(
+                                        system if system.low_rank_obc else None
+                                    ),
                                 )
                             del w_basis
                             free_mempool()
@@ -516,6 +519,11 @@ def run_benchmark(
                                                     t_factorize=t_factorize,
                                                     reanalyzed=did_analyze,
                                                     t_assemble=t_assemble,
+                                                    recover_system=(
+                                                        system
+                                                        if system.low_rank_obc
+                                                        else None
+                                                    ),
                                                     profiler=profiler,
                                                     log_memory=log_memory
                                                     and sample_idx == 0,
@@ -566,6 +574,7 @@ def run_benchmark(
                                                     t_factorize=res.t_factorize,
                                                     t_pre=res.t_pre,
                                                     t_solve=res.t_solve,
+                                                    t_woodbury=res.t_woodbury,
                                                     rtol=rtol,
                                                     restart=restart,
                                                     maxiter=maxiter,
@@ -579,6 +588,11 @@ def run_benchmark(
                                                     sample_str = (
                                                         f" sample={sample_idx + 1}/{n_samples}"
                                                         if n_samples > 1
+                                                        else ""
+                                                    )
+                                                    wb_str = (
+                                                        f", woodbury={res.t_woodbury:.2f}s"
+                                                        if system.low_rank_obc
                                                         else ""
                                                     )
                                                     print(
@@ -598,7 +612,7 @@ def run_benchmark(
                                                         f"basis={t_basis:.2f}s, "
                                                         f"analyze={res.t_analyze:.2f}s, "
                                                         f"fact={res.t_factorize:.2f}s, "
-                                                        f"solve={res.t_solve:.2f}s)",
+                                                        f"solve={res.t_solve:.2f}s{wb_str})",
                                                         flush=True,
                                                     )
 
