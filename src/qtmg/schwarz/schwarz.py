@@ -2,6 +2,7 @@
 
 """Single-level overlapping Schwarz preconditioner with quadratic CAP."""
 
+import warnings
 from collections.abc import Callable
 from typing import Any, Self
 
@@ -144,6 +145,8 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         ]
 
         self._cap_updates: list[LowRankUpdate | None] = []
+        max_cap_rank = 0
+        max_cap_ratio = 0.0
         for k, ramp in enumerate(self._cap_ramps):
             n_k = int(self.local_overlapping.indices[k].size)
             if self.woodbury_cap and self.cap_strength != 0.0 and n_k > 0:
@@ -152,13 +155,31 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                     cap_vals = (1j * self.cap_strength * ramp[ov_idx]).astype(
                         self.dtype, copy=False
                     )
-                    self._cap_updates.append(
-                        LowRankUpdate.from_diagonal(ov_idx, cap_vals, n_k)
-                    )
+                    upd = LowRankUpdate.from_diagonal(ov_idx, cap_vals, n_k)
+                    self._cap_updates.append(upd)
+                    n_core = max(1, int(self.local_overlapping.n_core(k)))
+                    if upd.rank > max_cap_rank:
+                        max_cap_rank = upd.rank
+                    ratio = upd.rank / n_core
+                    if ratio > max_cap_ratio:
+                        max_cap_ratio = ratio
                 else:
                     self._cap_updates.append(None)
             else:
                 self._cap_updates.append(None)
+
+        if max_cap_rank > 500 and max_cap_ratio > 0.05:
+            warnings.warn(
+                f"woodbury_cap=True created a high-rank CAP update "
+                f"(max subdomain rank {max_cap_rank}, {100.0 * max_cap_ratio:.1f}% "
+                "of interior core DOFs). Dense Woodbury factorization and solves "
+                "scale as O(r^3 + n*r) and may be slower and use significantly more "
+                "memory than absorbing CAP directly into the subdomain matrix "
+                "(e.g. using complex symmetric_indefinite/upper when the bare matrix "
+                "is real symmetric).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self._solvers = [
             WoodburySolver(solver_factory(), rhs_chunk_size=woodbury_rhs_chunk_size)
@@ -322,6 +343,10 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 "Call analyze(a) first."
             )
 
+        # Release stale Woodbury buffers from any previous factorization before
+        # extracting new submatrices to reduce peak GPU memory.
+        self.clear_woodbury_state()
+
         a_base, global_update = self._unwrap_matrix(a)
         new_submatrices = self._extract_submatrices(a_base)
 
@@ -368,6 +393,10 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             ``DCSX``, it must be full (``symmetry=None``) and allocated.
 
         """
+        # Release stale Woodbury buffers from any previous factorization before
+        # extracting new submatrices to reduce peak GPU memory.
+        self.clear_woodbury_state()
+
         a_base, global_update = self._unwrap_matrix(a)
         new_submatrices = self._extract_submatrices(a_base)
         if self._submatrices is None:
@@ -447,6 +476,12 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             y = y_work
 
         return y[:, 0] if is_1d else y
+
+    def clear_woodbury_state(self) -> None:
+        """Releases Woodbury ``W`` and capacitance buffers while preserving analysis."""
+        for solver in self._solvers:
+            solver.clear_woodbury_state()
+        self._is_factorized = False
 
     def reset(self) -> None:
         """Resets symbolic analysis and factorization state without closing solvers."""

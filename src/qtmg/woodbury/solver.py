@@ -170,7 +170,8 @@ class WoodburySolver:
         """Rank of the currently active low-rank update (0 if none)."""
         return 0 if self._update is None else self._update.rank
 
-    def _clear_woodbury_state(self) -> None:
+    def clear_woodbury_state(self) -> None:
+        """Releases Woodbury capacitance and ``W`` buffers without resetting analysis."""
         self._update = None
         self._w = None
         self._k_lu = None
@@ -180,26 +181,67 @@ class WoodburySolver:
     @profiler.profile(label="WoodburySolver: analyze", level="debug")
     def analyze(self, a0: sparse.spmatrix) -> None:
         """Runs symbolic analysis on the bare matrix ``a0``."""
-        self._clear_woodbury_state()
+        self.clear_woodbury_state()
         self.base_solver.analyze(a0)
 
-    def _solve_u(self, u_dense: NDArray) -> NDArray:
-        """Computes ``W = A_0^{-1} U`` with optional column chunking."""
-        n, r = u_dense.shape
-        if self.rhs_chunk_size is None or r <= self.rhs_chunk_size:
-            w = real_aware_solve(self.base_solver, u_dense)
-            return w[:, None] if w.ndim == 1 else w
+    def _compute_w_and_vw(
+        self,
+        update: LowRankUpdate,
+        output_rows: slice | NDArray | None,
+    ) -> tuple[NDArray, NDArray]:
+        """Computes sliced ``W = (A_0^{-1} U)[output_rows, :]`` and ``V @ W``.
 
-        w_dtype = xp.result_type(self.base_solver.matrix_dtype, u_dense.dtype)
-        w = xp.empty((n, r), dtype=w_dtype)
+        When ``rhs_chunk_size`` is smaller than ``update.rank``, densifies ``U``
+        and solves ``A_0^{-1} U`` in column chunks so neither the full dense
+        ``U`` nor the full un-sliced ``W`` is materialized at once.
+        """
+        n, r = update.u.shape
+        if self.rhs_chunk_size is None or r <= self.rhs_chunk_size:
+            u_dense = update.u_as_dense()
+            w = real_aware_solve(self.base_solver, u_dense)
+            del u_dense
+            if w.ndim == 1:
+                w = w[:, None]
+            vw = update.v @ w
+            if output_rows is not None:
+                # Explicitly copy so the full (n, r) buffer is freed when
+                # output_rows is a slice view.
+                w_out = xp.array(w[output_rows, :], copy=True, order="C")
+                del w
+            else:
+                w_out = w
+            return w_out, vw
+
+        if output_rows is None:
+            n_out = n
+        elif isinstance(output_rows, slice):
+            n_out = len(range(*output_rows.indices(n)))
+        else:
+            n_out = int(xp.asarray(output_rows).size)
+
+        u_is_sparse = sparse.issparse(update.u)
+        u_src = update.u.tocsc() if u_is_sparse else xp.asarray(update.u)
+        w_dtype = xp.result_type(self.base_solver.matrix_dtype, update.u.dtype)
+        vw_dtype = xp.result_type(update.v.dtype, w_dtype)
+        w_out = xp.empty((n_out, r), dtype=w_dtype)
+        vw = xp.empty((r, r), dtype=vw_dtype)
+
         step = self.rhs_chunk_size
         for j0 in range(0, r, step):
             j1 = min(j0 + step, r)
-            w_chunk = real_aware_solve(self.base_solver, u_dense[:, j0:j1])
+            u_chunk = u_src[:, j0:j1].toarray() if u_is_sparse else u_src[:, j0:j1]
+            w_chunk = real_aware_solve(self.base_solver, u_chunk)
+            del u_chunk
             if w_chunk.ndim == 1:
                 w_chunk = w_chunk[:, None]
-            w[:, j0:j1] = w_chunk
-        return w
+            vw[:, j0:j1] = update.v @ w_chunk
+            w_out[:, j0:j1] = (
+                w_chunk[output_rows, :] if output_rows is not None else w_chunk
+            )
+            del w_chunk
+
+        del u_src
+        return w_out, vw
 
     @profiler.profile(label="WoodburySolver: factorize", level="debug")
     def factorize(
@@ -227,7 +269,7 @@ class WoodburySolver:
             memory and solve FLOPs.
 
         """
-        self._clear_woodbury_state()
+        self.clear_woodbury_state()
         self.base_solver.factorize(a0)
         self._output_rows = output_rows
 
@@ -239,18 +281,16 @@ class WoodburySolver:
                 f"update shape {update.shape} does not match a0 shape {a0.shape}."
             )
 
-        u_dense = update.u_as_dense()
-        w = self._solve_u(u_dense)
-        del u_dense
+        w_out, vw = self._compute_w_and_vw(update, output_rows)
 
-        # Form capacitance matrix K = C^{-1} + V @ W.
-        vw = update.v @ w
+        # Form capacitance matrix K = C^{-1} + V @ W in place when dtype matches.
         c_inv = update.get_c_inv()
         k_dtype = xp.result_type(
             vw.dtype,
             c_inv.dtype if c_inv is not None else xp.float64,
         )
-        k_mat = xp.array(vw, dtype=k_dtype, copy=True)
+        k_mat = vw if vw.dtype == k_dtype else vw.astype(k_dtype)
+        del vw
         r = update.rank
         if c_inv is None:
             diag_idx = xp.arange(r)
@@ -263,7 +303,7 @@ class WoodburySolver:
 
         self._k_lu = dense_linalg.lu_factor(k_mat)
         self._k_dtype = k_dtype
-        self._w = w[output_rows, :] if output_rows is not None else w
+        self._w = w_out
         self._update = update
 
     @profiler.profile(label="WoodburySolver: solve", level="debug")
@@ -308,7 +348,7 @@ class WoodburySolver:
 
     def reset(self) -> None:
         """Resets Woodbury state and the wrapped base solver."""
-        self._clear_woodbury_state()
+        self.clear_woodbury_state()
         self.base_solver.reset()
 
     def get_memory_info(self) -> dict[str, Any]:
@@ -351,7 +391,7 @@ class WoodburySolver:
 
     def close(self) -> None:
         """Releases Woodbury state and closes the wrapped base solver."""
-        self._clear_woodbury_state()
+        self.clear_woodbury_state()
         self.base_solver.close()
 
     def __enter__(self) -> Self:

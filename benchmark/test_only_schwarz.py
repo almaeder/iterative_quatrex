@@ -269,6 +269,12 @@ def run_benchmark(
             bare_subdomain = (system.low_rank_obc or system.woodbury_obc) and (
                 cap_val == 0.0 or woodbury_cap
             )
+            complex_symmetric_cap = (
+                (system.low_rank_obc or system.woodbury_obc)
+                and base_is_real
+                and cap_val != 0.0
+                and not woodbury_cap
+            )
             solver_is_complex = (not base_is_real) or (
                 cap_val != 0.0 and not woodbury_cap
             )
@@ -283,6 +289,11 @@ def run_benchmark(
                         if base_is_real
                         else "hermitian_indefinite"
                     )
+                    m_view = "upper"
+                elif complex_symmetric_cap:
+                    # Real symmetric A_0 + imaginary diagonal CAP i*D is
+                    # complex symmetric (A^T = A), enabling upper LDL^T.
+                    m_prop = "symmetric_indefinite"
                     m_view = "upper"
                 else:
                     m_prop = "general"
@@ -795,6 +806,7 @@ def run_benchmark(
                                         mem_peak_device_sum=peak_dev_sum,
                                     )
 
+                    precond.clear_woodbury_state()
                     free_mempool()
 
             free_mempool()

@@ -238,3 +238,40 @@ def test_real_aware_solve_helper():
     x = real_aware_solve(solver, b)
     xp.testing.assert_allclose(a0.astype(xp.complex128) @ x, b, atol=1e-12)
     solver.close()
+
+
+@pytest.mark.parametrize("rhs_chunk_size", [None, 2])
+def test_woodbury_output_rows_owns_buffer_and_clear_state(rhs_chunk_size):
+    """output_rows copies out of full W (no view retention) and clear_woodbury_state preserves analysis."""
+    n = 14
+    a0 = _tridiagonal_real(n).tocsc()
+    rng = np.random.default_rng(21)
+
+    cap = LowRankUpdate.from_diagonal(
+        xp.asarray([0, 1, 10, 11, 12, 13], dtype=xp.int64),
+        xp.asarray([0.5j, 0.2j, 0.1j, 0.2j, 0.4j, 0.6j], dtype=xp.complex128),
+        n,
+    )
+    b = xp.asarray(rng.standard_normal((n, 3)) + 1j * rng.standard_normal((n, 3)))
+    x_ref = xp.linalg.solve(a0.toarray().astype(xp.complex128) + cap.to_dense(), b)
+
+    with WoodburySolver(
+        SuperLU(matrix_dtype=xp.float64), rhs_chunk_size=rhs_chunk_size
+    ) as ws:
+        ws.analyze(a0)
+        ws.factorize(a0, update=cap, output_rows=slice(0, 8))
+        assert ws._w is not None
+        assert ws._w.shape == (8, cap.rank)
+        assert ws._w.base is None
+        xp.testing.assert_allclose(ws.solve(b), x_ref[:8, :], atol=1e-11)
+
+        # clear_woodbury_state releases W and K_lu while keeping symbolic analysis.
+        ws.clear_woodbury_state()
+        assert ws.is_analyzed
+        assert ws.rank == 0
+        mem = ws.get_memory_info()
+        assert mem["total_woodbury_bytes"] == 0
+
+        # Re-factorize without re-analyzing.
+        ws.factorize(a0, update=cap, output_rows=slice(0, 8))
+        xp.testing.assert_allclose(ws.solve(b), x_ref[:8, :], atol=1e-11)
