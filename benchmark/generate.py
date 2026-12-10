@@ -91,6 +91,9 @@ class BenchmarkSystem:
         self.qtbm = qtbm
         self._woodbury_obc = bool(woodbury_obc)
         self._current_obc_results: dict | None = None
+        self._bare_expanded_template: DCSX = (
+            self.qtbm.bare_system_matrix.create_expanded_template()
+        )
         self.transport_direction = "abc".index(config.device.transport_direction)
         self.lattice_vectors = expand_lattice(device, config)
         self.periodic = read_periodicity(config)
@@ -401,7 +404,9 @@ class BenchmarkSystem:
             obc_results = {}
             free_mempool()
 
-            bare_expanded = self.qtbm.bare_system_matrix.expand_symmetry()
+            bare_expanded = self.qtbm.bare_system_matrix.expand_symmetry(
+                out=self._bare_expanded_template
+            )
             for contact in self.device.contacts:
                 obc_result = contact.compute_boundary(
                     bare_expanded,
@@ -457,18 +462,19 @@ class BenchmarkSystem:
                     obc_results=obc_results,
                     energy_ind=0,
                 )
-                del bare_expanded
+                self._bare_expanded_template.free_data()
                 bare_expanded = None
                 yield self.qtbm.system_matrix, rhs
             elif expand_low_rank:
                 self.qtbm.bare_system_matrix.free_data()
                 yield bare_expanded, rhs
             else:
-                del bare_expanded
+                self._bare_expanded_template.free_data()
                 bare_expanded = None
                 yield self.qtbm.bare_system_matrix, rhs
         finally:
             self._current_obc_results = None
+            self._bare_expanded_template.free_data()
             if bare_expanded is not None:
                 del bare_expanded
             self.qtbm.bare_system_matrix.free_data()

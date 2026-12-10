@@ -241,6 +241,48 @@ class TestConversion:
 
         assert xp.allclose(test, reference)
 
+    def test_expand_symmetry_reusable_template(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+        symmetry: str | None,
+    ):
+        """Tests zero-sort chunked symmetry expansion into a reusable DCSX template."""
+        if symmetry is None or symmetry == "upper-triangular":
+            pytest.skip("Expand symmetry is only relevant for symmetric matrices.")
+
+        __, coo, dcsx = _create_coo_dcsx(
+            size=size,
+            local_stack_shape=local_stack_shape,
+            symmetry=symmetry,
+        )
+
+        template = dcsx.create_expanded_template()
+        assert template._data is None
+        assert template.symmetry is None
+        assert dcsx._expand_plan is not None
+        assert isinstance(dcsx._expand_plan.dst_self, np.ndarray)
+        assert isinstance(dcsx._expand_plan.dst_local, np.ndarray)
+        assert isinstance(dcsx._expand_plan.local_indices, np.ndarray)
+
+        # Force multi-chunk scatter with a small chunk_size.
+        out = dcsx.expand_symmetry(out=template, chunk_size=7)
+        assert out is template
+
+        reference = coo.toarray() + xp.triu(
+            symmetry_ops[symmetry](coo.toarray()), k=1
+        ).swapaxes(-1, -2)
+        reference = xp.broadcast_to(reference, local_stack_shape + (size, size))
+        assert xp.allclose(out._to_dense(), reference)
+
+        # Reuse template after free_data() and updated numerical values.
+        template.free_data()
+        assert template._data is None
+        dcsx.data *= 2.5
+        out2 = dcsx.expand_symmetry(out=template, chunk_size=7)
+        assert out2 is template
+        assert xp.allclose(out2._to_dense(), 2.5 * reference)
+
 
 @pytest.mark.mpi(min_size=2)
 class TestConversionDist(TestConversion):

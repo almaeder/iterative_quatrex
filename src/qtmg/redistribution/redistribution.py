@@ -216,12 +216,11 @@ def _to_local_csr(
             raise ValueError(
                 f"Expected local matrix of shape {expected_shape}, got {a.shape}."
             )
-        data = a.data  # Raises ValueError if unallocated.
-        out_dtype = data.dtype if dtype is None else xp.dtype(dtype)
-        return sparse.coo_matrix(
-            (data.astype(out_dtype, copy=False), (a.row_ind, a.col_ind)),
-            shape=a.shape,
-        ).tocsr()
+        _ = a.data  # Raises ValueError if unallocated.
+        a_csr = a.tocsr()
+        if dtype is not None:
+            a_csr = a_csr.astype(xp.dtype(dtype), copy=False)
+        return a_csr
 
     if not sparse.issparse(a):
         raise TypeError("a must be a sparse matrix or DCSX instance.")

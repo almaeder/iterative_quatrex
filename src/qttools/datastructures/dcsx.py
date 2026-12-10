@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.sparse import get_index_dtype
 
@@ -11,7 +13,18 @@ from qttools import NDArray, sparse, xp
 from qttools.comm import comm
 from qttools.datastructures.csx import CSX, symmetry_ops
 from qttools.datastructures.csx_routines import make_canonical_coo
-from qttools.utils.gpu_utils import get_host
+from qttools.utils.gpu_utils import free_mempool, get_host
+
+
+@dataclass(frozen=True)
+class _SymmetryExpandPlan:
+    """Host-resident ``int32`` scatter plan for zero-sort symmetry expansion."""
+
+    nnz_expanded: int
+    dst_self: np.ndarray
+    dst_local: np.ndarray
+    local_indices: np.ndarray
+    dst_recv: dict[int, np.ndarray]
 
 
 class DCSX:
@@ -86,6 +99,7 @@ class DCSX:
         self.is_neighbour: NDArray | None = None
         self.num_neighbour_indices: NDArray | None = None
         self.neighbour_indices: dict[int, NDArray] | None = None
+        self._expand_plan: _SymmetryExpandPlan | None = None
 
     def __getattr__(self, name: str):
         if name in self._DELEGATED:
@@ -451,11 +465,97 @@ class DCSX:
         new_row_ind, new_col_ind, __, __ = self._expand_sparsity()
         return new_row_ind, new_col_ind
 
+    def create_expanded_template(self) -> DCSX:
+        """Creates a deallocated full (``symmetry=None``) ``DCSX`` template and
+        caches a host-resident scatter plan for zero-sort symmetry expansion.
+
+        Calling this once during initialization allows subsequent calls to
+        :meth:`expand_symmetry` with ``out=template`` to scatter data directly
+        into ``template.data`` in fixed-size chunks without running
+        ``lexsort`` or concatenating full arrays on every energy point.
+
+        Returns
+        -------
+        DCSX
+            A deallocated (``_data is None``) full ``DCSX`` matrix with
+            canonical sorted sparsity.
+
+        """
+        if self.symmetry == "upper-triangular":
+            raise ValueError(
+                "Symmetrization is not supported for upper-triangular matrices."
+            )
+
+        new_row_ind, new_col_ind, sort_idx, local_indices = self._expand_sparsity()
+        nnz_expanded = int(new_row_ind.size)
+        index_type = get_index_dtype(maxval=nnz_expanded)
+
+        # Invert gather permutation `sort_idx` into scatter destinations:
+        # unsorted[i] -> sorted[inv_perm[i]].
+        inv_perm = xp.empty(nnz_expanded, dtype=index_type)
+        inv_perm[sort_idx] = xp.arange(nnz_expanded, dtype=index_type)
+        del sort_idx
+
+        offset = int(self.nnz)
+        dst_self = np.array(get_host(inv_perm[:offset]), copy=True)
+
+        dst_recv: dict[int, np.ndarray] = {}
+        my_rank = comm.block.rank
+        for rank in range(comm.block.size):
+            if rank < my_rank and self.is_neighbour[my_rank, rank]:
+                n_r = int(self.num_neighbour_indices[my_rank, rank])
+                dst_recv[rank] = np.array(
+                    get_host(inv_perm[offset : offset + n_r]), copy=True
+                )
+                offset += n_r
+
+        dst_local = np.array(get_host(inv_perm[offset:]), copy=True)
+        local_indices_host = np.array(
+            get_host(local_indices.astype(index_type, copy=False)), copy=True
+        )
+        del inv_perm, local_indices
+        free_mempool()
+
+        self._expand_plan = _SymmetryExpandPlan(
+            nnz_expanded=nnz_expanded,
+            dst_self=dst_self,
+            dst_local=dst_local,
+            local_indices=local_indices_host,
+            dst_recv=dst_recv,
+        )
+
+        _csx = CSX(
+            dtype=self.dtype,
+            num_rows=self.num_rows,
+            num_cols=self.num_cols,
+            local_stack_shape=self.local_stack_shape,
+            row_ind=new_row_ind,
+            col_ind=new_col_ind,
+        )
+        return DCSX(_csx=_csx, row_offsets=self.row_offsets)
+
     def expand_symmetry(
         self,
+        out: DCSX | None = None,
+        *,
+        chunk_size: int = 16_000_000,
     ) -> DCSX:
-        """Symmetrizes the DCSX matrix. This returns a new DCSX matrix
-        that is the symmetrized version of the original matrix.
+        """Symmetrizes the DCSX matrix.
+
+        When ``out`` (created by :meth:`create_expanded_template`) is provided,
+        allocates ``out.data`` if needed and scatters entries directly into
+        ``out.data`` in chunks using the cached host-resident plan, avoiding
+        repeated sorting and full-array concatenation.
+
+        Parameters
+        ----------
+        out : DCSX, optional
+            Pre-allocated or deallocated full ``DCSX`` template returned by
+            :meth:`create_expanded_template`. If ``None`` (default), a new
+            ``DCSX`` matrix is constructed.
+        chunk_size : int, optional
+            Number of elements scattered per GPU chunk when ``out`` is
+            provided. Default is ``16_000_000``.
 
         Returns
         -------
@@ -467,6 +567,78 @@ class DCSX:
             raise ValueError(
                 "Symmetrization is not supported for upper-triangular matrices."
             )
+
+        if out is not None:
+            if self.symmetry is None:
+                raise ValueError(
+                    "Symmetrization is only relevant for symmetric matrices."
+                )
+            if self._expand_plan is None:
+                raise ValueError(
+                    "No cached expansion plan on this DCSX. Call "
+                    "create_expanded_template() first."
+                )
+            if chunk_size < 1:
+                raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
+
+            plan = self._expand_plan
+            if out.symmetry is not None:
+                raise ValueError("Target 'out' DCSX must have symmetry=None.")
+            if out.shape != self.shape:
+                raise ValueError(
+                    f"Target 'out' shape {out.shape} does not match {self.shape}."
+                )
+            if out.local_stack_shape != self.local_stack_shape:
+                raise ValueError(
+                    f"Target 'out' local_stack_shape {out.local_stack_shape} "
+                    f"does not match {self.local_stack_shape}."
+                )
+            if out.nnz != plan.nnz_expanded:
+                raise ValueError(
+                    f"Target 'out' nnz ({out.nnz}) does not match expanded nnz "
+                    f"({plan.nnz_expanded})."
+                )
+            if out.dtype != self.dtype:
+                raise ValueError(
+                    f"Target 'out' dtype {out.dtype} does not match {self.dtype}."
+                )
+
+            if out._csx._data is None:
+                out.allocate_data()
+
+            out_data = out._csx._data
+            src_data = self.data
+            sym_op = symmetry_ops[self.symmetry]
+
+            recv_data = self._communicate_quantity(src_data)
+
+            nnz_self = int(plan.dst_self.size)
+            for i0 in range(0, nnz_self, chunk_size):
+                i1 = min(i0 + chunk_size, nnz_self)
+                dst = xp.asarray(plan.dst_self[i0:i1])
+                out_data[..., dst] = src_data[..., i0:i1]
+                del dst
+
+            n_local = int(plan.local_indices.size)
+            for i0 in range(0, n_local, chunk_size):
+                i1 = min(i0 + chunk_size, n_local)
+                src_idx = xp.asarray(plan.local_indices[i0:i1])
+                dst = xp.asarray(plan.dst_local[i0:i1])
+                out_data[..., dst] = sym_op(src_data[..., src_idx])
+                del src_idx, dst
+
+            for rank, dst_host in plan.dst_recv.items():
+                n_r = int(dst_host.size)
+                r_data = recv_data[rank]
+                for i0 in range(0, n_r, chunk_size):
+                    i1 = min(i0 + chunk_size, n_r)
+                    dst = xp.asarray(dst_host[i0:i1])
+                    out_data[..., dst] = sym_op(r_data[..., i0:i1])
+                    del dst
+
+            del recv_data
+            return out
+
         (new_row_ind, new_col_ind, sort_idx, local_indices) = self._expand_sparsity()
 
         # NOTE: All of the below could be cached, but then we start to
@@ -499,8 +671,7 @@ class DCSX:
             _csx=_csx,
             row_offsets=self.row_offsets,
         )
-        dcsx.allocate_data()
-        dcsx.data = new_data
+        dcsx._csx._data = new_data
 
         return dcsx
 
