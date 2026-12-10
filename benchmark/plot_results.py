@@ -208,6 +208,39 @@ def _derive_direct_breakdown_tag(device_rows: list[dict]) -> str:
     return tag
 
 
+def _opt_float(raw: dict[str, str], key: str, default: float = float("nan")) -> float:
+    val = raw.get(key, "").strip()
+    return float(val) if val else default
+
+
+def _opt_int(raw: dict[str, str], key: str, default: int = 0) -> int:
+    val = raw.get(key, "").strip()
+    return int(val) if val else default
+
+
+def _opt_bool(raw: dict[str, str], key: str, default: bool = False) -> bool:
+    val = raw.get(key, "").strip().lower()
+    if not val:
+        return default
+    return val == "true"
+
+
+def _fmt_count_short(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.0f}K"
+    return str(n)
+
+
+def _parse_rank_floats(raw: str) -> list[float]:
+    if not raw.strip():
+        return []
+    return [float(x) for x in raw.split(";") if x.strip()]
+
+
 def _parse_chunk_iters(raw: str) -> list[int]:
     if not raw.strip():
         return []
@@ -283,6 +316,47 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "restart": int(raw["restart"]) if raw.get("restart", "").strip() else 100,
         "maxiter": int(raw["maxiter"]) if raw.get("maxiter", "").strip() else 100,
         "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
+        "solver_dtype": raw.get("solver_dtype", "").strip(),
+        "solver_property": raw.get("solver_property", "").strip(),
+        "solver_view": raw.get("solver_view", "").strip(),
+        "solver_is_complex": _opt_bool(raw, "solver_is_complex", False),
+        "n_local_domains_max": _opt_int(raw, "n_local_domains_max", 0),
+        "sub_nnz_global": _opt_int(raw, "sub_nnz_global", 0),
+        "lu_nnz_global": _opt_int(raw, "lu_nnz_global", 0),
+        "fill_in_ratio": _opt_float(raw, "fill_in_ratio"),
+        "woodbury_rank_sum": _opt_int(raw, "woodbury_rank_sum", 0),
+        "mem_baseline_outside_gib": _opt_float(raw, "mem_baseline_outside_gib"),
+        "mem_static_system_gib": _opt_float(raw, "mem_static_system_gib"),
+        "mem_static_partition_gib": _opt_float(raw, "mem_static_partition_gib"),
+        "mem_assembled_a_gib": _opt_float(raw, "mem_assembled_a_gib"),
+        "mem_assembled_rhs_gib": _opt_float(raw, "mem_assembled_rhs_gib"),
+        "mem_analyze_peak_gib": _opt_float(raw, "mem_analyze_peak_gib"),
+        "mem_after_analyze_gib": _opt_float(raw, "mem_after_analyze_gib"),
+        "mem_factor_peak_gib": _opt_float(raw, "mem_factor_peak_gib"),
+        "mem_after_factor_gib": _opt_float(raw, "mem_after_factor_gib"),
+        "mem_submatrices_gib": _opt_float(raw, "mem_submatrices_gib"),
+        "mem_cudss_live_gib": _opt_float(raw, "mem_cudss_live_gib"),
+        "mem_cudss_perm_est_gib": _opt_float(raw, "mem_cudss_perm_est_gib"),
+        "mem_woodbury_gib": _opt_float(raw, "mem_woodbury_gib"),
+        "mem_gmres_peak_gib": _opt_float(raw, "mem_gmres_peak_gib"),
+        "mem_gmres_v_basis_alloc_gib": _opt_float(raw, "mem_gmres_v_basis_alloc_gib"),
+        "mem_gmres_v_basis_used_gib": _opt_float(raw, "mem_gmres_v_basis_used_gib"),
+        "mem_gmres_subspace_gib": _opt_float(raw, "mem_gmres_subspace_gib"),
+        "mem_gmres_subspace_sum_gib": _opt_float(raw, "mem_gmres_subspace_sum_gib"),
+        "mem_peak_pool_max_gib": _opt_float(raw, "mem_peak_pool_max_gib"),
+        "mem_peak_pool_sum_gib": _opt_float(raw, "mem_peak_pool_sum_gib"),
+        "mem_peak_device_max_gib": _opt_float(raw, "mem_peak_device_max_gib"),
+        "mem_peak_device_sum_gib": _opt_float(raw, "mem_peak_device_sum_gib"),
+        "mem_peak_pool_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_peak_pool_per_rank_gib", "")
+        ),
+        "mem_peak_device_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_peak_device_per_rank_gib", "")
+        ),
+        "mem_after_factor_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_after_factor_per_rank_gib", "")
+        ),
+        "has_memory": not np.isnan(_opt_float(raw, "mem_peak_pool_max_gib")),
     }
 
 
@@ -308,6 +382,38 @@ def _parse_direct_row(raw: dict[str, str]) -> dict:
         "t_total": float(raw["t_total"]),
         "max_rel_res": float(raw["max_rel_res"]),
         "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
+        "matrix_is_complex": _opt_bool(
+            raw, "matrix_is_complex", "complex" in raw.get("matrix_dtype", "")
+        ),
+        "nnz_global": _opt_int(raw, "nnz_global", 0),
+        "lu_nnz_global": _opt_int(raw, "lu_nnz_global", 0),
+        "fill_in_ratio": _opt_float(raw, "fill_in_ratio"),
+        "mem_baseline_outside_gib": _opt_float(raw, "mem_baseline_outside_gib"),
+        "mem_static_system_gib": _opt_float(raw, "mem_static_system_gib"),
+        "mem_assembled_a_gib": _opt_float(raw, "mem_assembled_a_gib"),
+        "mem_assembled_rhs_gib": _opt_float(raw, "mem_assembled_rhs_gib"),
+        "mem_analyze_peak_gib": _opt_float(raw, "mem_analyze_peak_gib"),
+        "mem_after_analyze_gib": _opt_float(raw, "mem_after_analyze_gib"),
+        "mem_factor_peak_gib": _opt_float(raw, "mem_factor_peak_gib"),
+        "mem_after_factor_gib": _opt_float(raw, "mem_after_factor_gib"),
+        "mem_cudss_live_gib": _opt_float(raw, "mem_cudss_live_gib"),
+        "mem_cudss_perm_est_gib": _opt_float(raw, "mem_cudss_perm_est_gib"),
+        "mem_cudss_peak_est_gib": _opt_float(raw, "mem_cudss_peak_est_gib"),
+        "mem_solve_peak_gib": _opt_float(raw, "mem_solve_peak_gib"),
+        "mem_peak_pool_max_gib": _opt_float(raw, "mem_peak_pool_max_gib"),
+        "mem_peak_pool_sum_gib": _opt_float(raw, "mem_peak_pool_sum_gib"),
+        "mem_peak_device_max_gib": _opt_float(raw, "mem_peak_device_max_gib"),
+        "mem_peak_device_sum_gib": _opt_float(raw, "mem_peak_device_sum_gib"),
+        "mem_peak_pool_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_peak_pool_per_rank_gib", "")
+        ),
+        "mem_peak_device_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_peak_device_per_rank_gib", "")
+        ),
+        "mem_after_factor_per_rank_gib": _parse_rank_floats(
+            raw.get("mem_after_factor_per_rank_gib", "")
+        ),
+        "has_memory": not np.isnan(_opt_float(raw, "mem_peak_pool_max_gib")),
     }
 
 
@@ -834,6 +940,377 @@ def plot_direct_phase_breakdown(
     plt.close(fig)
 
 
+def _safe_val(val: float) -> float:
+    return 0.0 if np.isnan(val) else max(0.0, float(val))
+
+
+def plot_memory_vs_energy(
+    group_rows: list[dict],
+    *,
+    is_direct: bool,
+    title: str,
+    output_path: Path,
+) -> None:
+    """Plots GPU memory components and RHS column count as a function of energy."""
+    mem_rows = [r for r in group_rows if r.get("has_memory", False)]
+    if not mem_rows:
+        return
+
+    by_energy: dict[float, list[dict]] = defaultdict(list)
+    for r in mem_rows:
+        by_energy[r["energy"]].append(r)
+
+    energies = sorted(by_energy.keys())
+    peak_dev = [
+        max(_safe_val(r["mem_peak_device_max_gib"]) for r in by_energy[e])
+        for e in energies
+    ]
+    peak_pool = [
+        max(_safe_val(r["mem_peak_pool_max_gib"]) for r in by_energy[e])
+        for e in energies
+    ]
+    after_fac = [
+        max(_safe_val(r["mem_after_factor_gib"]) for r in by_energy[e])
+        for e in energies
+    ]
+    static_sys = [
+        max(_safe_val(r["mem_static_system_gib"]) for r in by_energy[e])
+        for e in energies
+    ]
+    rhs_cols = [by_energy[e][0]["rhs_cols"] for e in energies]
+
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(8.5, 6.5))
+
+    axes[0].plot(
+        energies, peak_dev, marker="o", label="Peak device (incl. outside pool)"
+    )
+    axes[0].plot(energies, peak_pool, marker="s", label="Peak CuPy+cuDSS pool")
+    axes[0].plot(energies, after_fac, marker="^", label="Persistent after factorize")
+    axes[0].plot(energies, static_sys, linestyle="--", label="Static BenchmarkSystem")
+
+    if not is_direct:
+        gmres_alloc = [
+            max(_safe_val(r["mem_gmres_v_basis_alloc_gib"]) for r in by_energy[e])
+            for e in energies
+        ]
+        gmres_used = [
+            max(_safe_val(r["mem_gmres_v_basis_used_gib"]) for r in by_energy[e])
+            for e in energies
+        ]
+        axes[0].plot(
+            energies,
+            gmres_alloc,
+            marker="d",
+            linestyle=":",
+            label="GMRES v_basis (alloc)",
+        )
+        axes[0].plot(
+            energies,
+            gmres_used,
+            marker="x",
+            linestyle=":",
+            label="GMRES v_basis (used)",
+        )
+
+    axes[0].set_ylabel("Max GPU Memory / Rank (GiB)")
+    axes[0].set_ylim(bottom=0)
+    axes[0].grid()
+    axes[0].legend(fontsize=8)
+
+    axes[1].plot(energies, rhs_cols, marker="d", color="C3")
+    axes[1].set_xlabel("Energy (eV)")
+    axes[1].set_ylabel("RHS columns")
+    axes[1].set_ylim(bottom=0)
+    axes[1].grid()
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+
+
+def plot_memory_breakdown(
+    entries: list[tuple[str, str, list[dict]]],
+    *,
+    title: str,
+    output_path: Path,
+) -> None:
+    """Plots stacked GPU memory breakdown (max/GPU and sum across GPUs) with fill-in tags."""
+    valid_entries: list[tuple[str, str, dict]] = []
+    for label, kind, rows in entries:
+        mem_rows = [r for r in rows if r.get("has_memory", False)]
+        if not mem_rows:
+            continue
+        worst = max(mem_rows, key=lambda r: _safe_val(r["mem_peak_device_max_gib"]))
+        valid_entries.append((label, kind, worst))
+
+    if not valid_entries:
+        return
+
+    labels = [e[0] for e in valid_entries]
+    x = np.arange(len(labels))
+    width = min(0.6, 0.8 / max(1, len(labels) / 3))
+
+    outside = np.zeros(len(labels))
+    static = np.zeros(len(labels))
+    assembled = np.zeros(len(labels))
+    factors = np.zeros(len(labels))
+    woodbury = np.zeros(len(labels))
+    gmres_sub = np.zeros(len(labels))
+    workspace = np.zeros(len(labels))
+
+    pool_sum = np.zeros(len(labels))
+    outside_sum = np.zeros(len(labels))
+    annotations: list[str] = []
+
+    for i, (_label, kind, r) in enumerate(valid_entries):
+        out_i = _safe_val(r["mem_baseline_outside_gib"])
+        stat_i = _safe_val(r["mem_static_system_gib"]) + (
+            _safe_val(r.get("mem_static_partition_gib", float("nan")))
+            if kind == "schwarz"
+            else 0.0
+        )
+        asm_i = _safe_val(r["mem_assembled_a_gib"]) + _safe_val(
+            r["mem_assembled_rhs_gib"]
+        )
+        wb_i = (
+            _safe_val(r.get("mem_woodbury_gib", float("nan")))
+            if kind == "schwarz"
+            else 0.0
+        )
+        gsub_i = (
+            _safe_val(r.get("mem_gmres_subspace_gib", float("nan")))
+            if kind == "schwarz"
+            else 0.0
+        )
+
+        if kind == "schwarz":
+            fac_i = _safe_val(r["mem_cudss_live_gib"]) + _safe_val(
+                r.get("mem_submatrices_gib", float("nan"))
+            )
+            if fac_i == 0.0:
+                fac_i = max(
+                    0.0, _safe_val(r["mem_after_factor_gib"]) - stat_i - asm_i - wb_i
+                )
+        else:
+            fac_i = _safe_val(r["mem_cudss_live_gib"])
+            if fac_i == 0.0:
+                fac_i = max(0.0, _safe_val(r["mem_after_factor_gib"]) - stat_i - asm_i)
+
+        peak_pool_i = _safe_val(r["mem_peak_pool_max_gib"])
+        ws_i = max(0.0, peak_pool_i - (stat_i + asm_i + fac_i + wb_i + gsub_i))
+
+        outside[i] = out_i
+        static[i] = stat_i
+        assembled[i] = asm_i
+        factors[i] = fac_i
+        woodbury[i] = wb_i
+        gmres_sub[i] = gsub_i
+        workspace[i] = ws_i
+
+        pool_sum[i] = _safe_val(r["mem_peak_pool_sum_gib"])
+        dev_sum_i = _safe_val(r["mem_peak_device_sum_gib"])
+        outside_sum[i] = max(0.0, dev_sum_i - pool_sum[i])
+
+        if kind == "schwarz":
+            dt = r.get("solver_dtype") or r["precond_dtype"]
+            vw = r.get("solver_view") or "full"
+        else:
+            dt = r["matrix_dtype"]
+            vw = r["matrix_view"]
+        dt_short = (
+            "real64" if dt == "float64" else ("cplx128" if dt == "complex128" else dt)
+        )
+        lu_nnz = int(r.get("lu_nnz_global", 0))
+        fill = r.get("fill_in_ratio", float("nan"))
+        tot_i = out_i + stat_i + asm_i + fac_i + wb_i + gsub_i + ws_i
+        if lu_nnz > 0 and not np.isnan(fill):
+            annotations.append(
+                f"{tot_i:.2f} GiB\n{dt_short}/{vw}\nLU {_fmt_count_short(lu_nnz)} ({fill:.1f}x)"
+            )
+        else:
+            annotations.append(f"{tot_i:.2f} GiB\n{dt_short}/{vw}")
+
+    fig, axes = plt.subplots(1, 2, figsize=(max(10.5, 2.5 * len(labels) + 4.5), 5.8))
+
+    # Left: Max per GPU breakdown
+    ax = axes[0]
+    bottom = np.zeros(len(labels))
+    for vals, name, color in (
+        (outside, "Outside pool (CUDA/NCCL)", "#7f7f7f"),
+        (static, "Static (System + Partition)", "#1f77b4"),
+        (assembled, "Assembled (A + RHS)", "#17becf"),
+        (factors, "Factors / Submatrices", "#ff7f0e"),
+        (woodbury, "Woodbury (W + K_lu + U/V)", "#9467bd"),
+        (gmres_sub, "GMRES Subspace (alloc)", "#2ca02c"),
+        (workspace, "Transient Peak Workspace", "#d62728"),
+    ):
+        if np.any(vals > 0):
+            ax.bar(x, vals, width=width, bottom=bottom, label=name, color=color)
+            bottom = bottom + vals
+
+    for xi, tot, ann in zip(x, bottom, annotations):
+        ax.text(xi, tot, ann, ha="center", va="bottom", fontsize=7.5)
+
+    # Overlay per-rank peak device memory scatter points when multi-rank data exists.
+    plotted_rank_scatter = False
+    for xi, (_label, _kind, r) in zip(x, valid_entries):
+        dev_ranks = r.get("mem_peak_device_per_rank_gib", [])
+        if len(dev_ranks) > 1:
+            offsets = np.linspace(-width * 0.30, width * 0.30, len(dev_ranks))
+            ax.scatter(
+                xi + offsets,
+                dev_ranks,
+                color="black",
+                edgecolors="white",
+                linewidths=0.6,
+                s=28,
+                zorder=5,
+                label="Per-rank peak device" if not plotted_rank_scatter else None,
+            )
+            plotted_rank_scatter = True
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=20, ha="right", fontsize=8)
+    ax.set_ylabel("Peak GPU Memory / Rank (GiB)")
+    ax.set_title("Peak per GPU (worst-case energy)")
+    ax.set_ylim(bottom=0, top=max(float(np.max(bottom)) * 1.28, 0.1))
+    ax.grid(axis="y")
+    ax.legend(fontsize=7.5, loc="upper right")
+
+    # Right: Sum across all GPUs
+    ax2 = axes[1]
+    ax2.bar(
+        x, pool_sum, width=width, label="Peak CuPy+cuDSS Pool (sum)", color="#1f77b4"
+    )
+    if np.any(outside_sum > 0):
+        ax2.bar(
+            x,
+            outside_sum,
+            width=width,
+            bottom=pool_sum,
+            label="Outside pool (sum)",
+            color="#7f7f7f",
+        )
+    totals_sum = pool_sum + outside_sum
+    for xi, tot, (_, _, r) in zip(x, totals_sum, valid_entries):
+        ax2.text(
+            xi,
+            tot,
+            f"{tot:.2f} GiB\n({r['n_ranks']} GPUs)",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+        )
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels, rotation=20, ha="right", fontsize=8)
+    ax2.set_ylabel("Aggregate GPU Memory (GiB)")
+    ax2.set_title("Total across all GPUs")
+    ax2.set_ylim(bottom=0, top=max(float(np.max(totals_sum)) * 1.22, 0.1))
+    ax2.grid(axis="y")
+    ax2.legend(fontsize=8)
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+
+
+def plot_memory_per_rank(
+    entries: list[tuple[str, str, list[dict]]],
+    *,
+    title: str,
+    output_path: Path,
+) -> None:
+    """Plots per-rank resolved GPU memory scatter (Peak Pool/Device & Post-Factorize)."""
+    valid_entries: list[tuple[str, str, dict]] = []
+    for label, kind, rows in entries:
+        rank_rows = [
+            r
+            for r in rows
+            if r.get("mem_peak_pool_per_rank_gib")
+            or r.get("mem_peak_device_per_rank_gib")
+        ]
+        if not rank_rows:
+            continue
+        worst = max(rank_rows, key=lambda r: _safe_val(r["mem_peak_device_max_gib"]))
+        valid_entries.append((label, kind, worst))
+
+    if not valid_entries:
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 5.2), sharey=False)
+    max_rank_count = 1
+
+    for idx, (label, _kind, r) in enumerate(valid_entries):
+        color = f"C{idx % 10}"
+        pool_ranks = r.get("mem_peak_pool_per_rank_gib", [])
+        dev_ranks = r.get("mem_peak_device_per_rank_gib", [])
+        fac_ranks = r.get("mem_after_factor_per_rank_gib", [])
+
+        short_label = label.replace("\n", " ")
+        if dev_ranks:
+            ranks = np.arange(len(dev_ranks))
+            max_rank_count = max(max_rank_count, len(dev_ranks))
+            axes[0].scatter(
+                ranks,
+                dev_ranks,
+                color=color,
+                marker="o",
+                s=45,
+                zorder=4,
+                label=f"{short_label} (device peak)",
+            )
+            axes[0].plot(ranks, dev_ranks, color=color, linestyle=":", alpha=0.45)
+        if pool_ranks:
+            ranks = np.arange(len(pool_ranks))
+            max_rank_count = max(max_rank_count, len(pool_ranks))
+            axes[0].scatter(
+                ranks,
+                pool_ranks,
+                facecolors="none",
+                edgecolors=color,
+                marker="s",
+                s=45,
+                linewidths=1.4,
+                zorder=4,
+                label=f"{short_label} (pool peak)",
+            )
+        if fac_ranks:
+            ranks = np.arange(len(fac_ranks))
+            max_rank_count = max(max_rank_count, len(fac_ranks))
+            axes[1].scatter(
+                ranks,
+                fac_ranks,
+                color=color,
+                marker="^",
+                s=45,
+                zorder=4,
+                label=short_label,
+            )
+            axes[1].plot(ranks, fac_ranks, color=color, linestyle="--", alpha=0.45)
+
+    for ax, subtitle in (
+        (axes[0], "Peak GPU Memory per Rank (worst-case energy)"),
+        (axes[1], "Persistent Post-Factorize Pool Memory per Rank"),
+    ):
+        ax.set_xlabel("MPI Rank")
+        ax.set_ylabel("GPU Memory (GiB)")
+        ax.set_xticks(np.arange(max_rank_count))
+        ax.set_ylim(bottom=0)
+        ax.set_title(subtitle)
+        ax.grid(True)
+        ax.legend(fontsize=7.5)
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=300)
+    plt.close(fig)
+
+
 def generate_plots(
     csv_paths: list[Path],
     out_dir: Path | None = None,
@@ -1009,6 +1486,17 @@ def generate_plots(
         )
         written.append(out_path)
 
+        if any(r.get("has_memory", False) for r in group_rows):
+            mem_prefix = "two_level_memory" if is_two_level else "schwarz_memory"
+            mem_out = _device_dir(device) / f"{mem_prefix}_{opt_tag}.png"
+            plot_memory_vs_energy(
+                group_rows,
+                is_direct=False,
+                title=f"{title} — GPU Memory",
+                output_path=mem_out,
+            )
+            written.append(mem_out)
+
     for key, rows_by_cap in timing_groups.items():
         (
             device,
@@ -1135,6 +1623,22 @@ def generate_plots(
         )
         written.append(out_path)
 
+        if any(r.get("has_memory", False) for r in group_rows):
+            mem_out = _device_dir(device) / (
+                f"direct_memory_{solver}_{backend}_r{n_ranks}"
+                f"_{obc_tag}_view-{matrix_view}.png"
+            )
+            plot_memory_vs_energy(
+                group_rows,
+                is_direct=True,
+                title=(
+                    f"{device} — {solver} ({backend}, {n_ranks}r, "
+                    f"{obc_tag}, view={matrix_view}) — GPU Memory"
+                ),
+                output_path=mem_out,
+            )
+            written.append(mem_out)
+
     for device, groups_by_label in direct_by_device.items():
         device_rows = [r for grp in groups_by_label.values() for r in grp]
         b_tag = (
@@ -1149,6 +1653,43 @@ def generate_plots(
             output_path=out_path,
         )
         written.append(out_path)
+
+    # Combined (or standalone) GPU memory breakdown per device.
+    all_mem_devices = sorted(
+        set(schwarz_by_device.keys()) | set(direct_by_device.keys())
+    )
+    for device in all_mem_devices:
+        mem_entries: list[tuple[str, str, list[dict]]] = []
+        for cfg_label in sorted(direct_by_device.get(device, {}).keys()):
+            rows_d = direct_by_device[device][cfg_label]
+            if any(r.get("has_memory", False) for r in rows_d):
+                mem_entries.append((f"Direct: {cfg_label}", "direct", rows_d))
+        for cfg_label in sorted(schwarz_by_device.get(device, {}).keys()):
+            rows_s = schwarz_by_device[device][cfg_label]
+            if any(r.get("has_memory", False) for r in rows_s):
+                mem_entries.append((f"Schwarz: {cfg_label}", "schwarz", rows_s))
+        if mem_entries:
+            out_path = _device_dir(device) / f"memory_breakdown_{device}.png"
+            plot_memory_breakdown(
+                mem_entries,
+                title=f"{device} — GPU Memory Breakdown & Factorization Fill-in",
+                output_path=out_path,
+            )
+            written.append(out_path)
+
+            if any(
+                r.get("mem_peak_pool_per_rank_gib")
+                or r.get("mem_peak_device_per_rank_gib")
+                for _, _, rows_grp in mem_entries
+                for r in rows_grp
+            ):
+                rank_out = _device_dir(device) / f"memory_per_rank_{device}.png"
+                plot_memory_per_rank(
+                    mem_entries,
+                    title=f"{device} — Per-Rank GPU Memory Distribution",
+                    output_path=rank_out,
+                )
+                written.append(rank_out)
 
     return written
 

@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Self
+from typing import Any, Self
 
 from qttools import NDArray, sparse, xp
 from qttools.comm.comm import _SubCommunicator
@@ -248,6 +248,16 @@ class WFSolver(ABC):
                 "Expected 1 or 2 dimensions."
             )
         return self._solve(b)
+
+    def get_factorization_info(self) -> dict[str, Any]:
+        """Returns metadata and memory/fill-in statistics for the factorization."""
+        return {
+            "matrix_dtype": str(self.matrix_dtype),
+            "is_complex": bool(xp.issubdtype(self.matrix_dtype, xp.complexfloating)),
+            "bytes_per_entry": int(self.matrix_dtype.itemsize),
+            "matrix_property": self.matrix_property,
+            "matrix_view": self.matrix_view,
+        }
 
     def reset(self) -> None:
         """Resets analysis and factorization state to UNINITIALIZED."""

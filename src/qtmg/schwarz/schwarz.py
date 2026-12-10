@@ -3,7 +3,7 @@
 """Single-level overlapping Schwarz preconditioner with quadratic CAP."""
 
 from collections.abc import Callable
-from typing import Self
+from typing import Any, Self
 
 from qtmg.partitioning.overlap_addition import OverlappingPartition
 from qtmg.redistribution.redistribution import DomainRedistributor, _to_local_csr
@@ -455,6 +455,110 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self._submatrices = None
         self._is_analyzed = False
         self._is_factorized = False
+
+    def get_memory_info(self) -> dict[str, Any]:
+        """Returns memory and factorization statistics across local subdomains."""
+        n_local_domains = 0
+        sub_n_sum = 0
+        sub_n_max = 0
+        sub_nnz_sum = 0
+        submatrix_bytes = 0
+
+        lu_nnz_sum = 0
+        has_lu_nnz = False
+        cudss_perm_sum = 0
+        cudss_peak_est = 0
+        has_cudss_est = False
+
+        woodbury_rank_sum = 0
+        woodbury_rank_max = 0
+        woodbury_w_bytes = 0
+        woodbury_k_lu_bytes = 0
+        woodbury_update_bytes = 0
+        woodbury_total_bytes = 0
+
+        solver_dtype = (
+            str(self._solvers[0].matrix_dtype) if self._solvers else str(self.dtype)
+        )
+        solver_is_complex = (
+            bool(xp.issubdtype(self._solvers[0].matrix_dtype, xp.complexfloating))
+            if self._solvers
+            else bool(xp.issubdtype(self.dtype, xp.complexfloating))
+        )
+        solver_property = (
+            self._solvers[0].matrix_property if self._solvers else "general"
+        )
+        solver_view = self._solvers[0].matrix_view if self._solvers else "full"
+
+        running_perm = 0
+        for k, solver in enumerate(self._solvers):
+            a_k = self._submatrices[k] if self._submatrices is not None else None
+            if a_k is not None:
+                n_local_domains += 1
+                n_k = int(a_k.shape[0])
+                sub_n_sum += n_k
+                if n_k > sub_n_max:
+                    sub_n_max = n_k
+                sub_nnz_sum += int(a_k.nnz)
+                submatrix_bytes += int(a_k.data.nbytes)
+                if hasattr(a_k, "indices"):
+                    submatrix_bytes += int(a_k.indices.nbytes)
+                if hasattr(a_k, "indptr"):
+                    submatrix_bytes += int(a_k.indptr.nbytes)
+                if hasattr(a_k, "row"):
+                    submatrix_bytes += int(a_k.row.nbytes + a_k.col.nbytes)
+
+            wb_info = solver.get_memory_info()
+            rank_k = int(wb_info["rank"])
+            woodbury_rank_sum += rank_k
+            if rank_k > woodbury_rank_max:
+                woodbury_rank_max = rank_k
+            woodbury_w_bytes += int(wb_info["w_bytes"])
+            woodbury_k_lu_bytes += int(wb_info["k_lu_bytes"])
+            woodbury_update_bytes += int(wb_info["update_bytes"])
+            woodbury_total_bytes += int(wb_info["total_woodbury_bytes"])
+
+            base_info = wb_info["base_solver_info"]
+            if "lu_nnz" in base_info:
+                has_lu_nnz = True
+                lu_nnz_sum += int(base_info["lu_nnz"])
+            if "cudss_perm_dev_bytes" in base_info:
+                has_cudss_est = True
+                perm_k = int(base_info["cudss_perm_dev_bytes"])
+                peak_k = int(base_info.get("cudss_peak_dev_bytes", perm_k))
+                cudss_peak_est = max(cudss_peak_est, running_perm + peak_k)
+                running_perm += perm_k
+                cudss_perm_sum += perm_k
+
+        cap_ramps_bytes = sum(int(r.nbytes) for r in self._cap_ramps)
+
+        return {
+            "n_local_domains": n_local_domains,
+            "n_total_domains": int(self.overlapping.n_domains),
+            "solver_dtype": solver_dtype,
+            "solver_is_complex": solver_is_complex,
+            "solver_property": solver_property,
+            "solver_view": solver_view,
+            "submatrix_n_sum": sub_n_sum,
+            "submatrix_n_max": sub_n_max,
+            "submatrix_nnz_sum": sub_nnz_sum,
+            "submatrix_bytes": submatrix_bytes,
+            "lu_nnz_sum": lu_nnz_sum if has_lu_nnz else None,
+            "fill_in_ratio": (
+                (lu_nnz_sum / sub_nnz_sum)
+                if (has_lu_nnz and sub_nnz_sum > 0)
+                else float("nan")
+            ),
+            "cudss_perm_dev_bytes_sum": cudss_perm_sum if has_cudss_est else None,
+            "cudss_peak_dev_bytes_est": cudss_peak_est if has_cudss_est else None,
+            "woodbury_rank_sum": woodbury_rank_sum,
+            "woodbury_rank_max": woodbury_rank_max,
+            "woodbury_w_bytes": woodbury_w_bytes,
+            "woodbury_k_lu_bytes": woodbury_k_lu_bytes,
+            "woodbury_update_bytes": woodbury_update_bytes,
+            "woodbury_total_bytes": woodbury_total_bytes,
+            "cap_ramps_bytes": cap_ramps_bytes,
+        }
 
     def close(self) -> None:
         """Releases all subdomain solver resources and cached submatrices."""

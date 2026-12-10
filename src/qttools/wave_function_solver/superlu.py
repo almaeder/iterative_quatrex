@@ -2,6 +2,8 @@
 
 """Includes the SuperLU wave function solver."""
 
+from typing import Any
+
 from qttools import NDArray, sparse, xp
 from qttools.comm.comm import _SubCommunicator
 from qttools.profiling import Profiler
@@ -87,3 +89,12 @@ class SuperLU(WFSolver):
     def _reset(self) -> None:
         """Releases the cached LU factorization."""
         self._lu = None
+
+    def get_factorization_info(self) -> dict[str, Any]:
+        """Returns factorization metadata and SuperLU factor nonzero count."""
+        info = super().get_factorization_info()
+        if self._lu is not None and hasattr(self._lu, "nnz"):
+            lu_nnz = int(self._lu.nnz)
+            info["lu_nnz"] = lu_nnz
+            info["lu_values_bytes"] = lu_nnz * int(self.matrix_dtype.itemsize)
+        return info

@@ -2,7 +2,7 @@
 
 """Sherman-Morrison-Woodbury solver wrapping a base ``WFSolver``."""
 
-from typing import Self
+from typing import Any, Self
 
 from qtmg.woodbury.low_rank import LowRankUpdate, _complex_dtype_for_real
 from qttools import NDArray, sparse, xp
@@ -310,6 +310,44 @@ class WoodburySolver:
         """Resets Woodbury state and the wrapped base solver."""
         self._clear_woodbury_state()
         self.base_solver.reset()
+
+    def get_memory_info(self) -> dict[str, Any]:
+        """Returns memory breakdown of the Woodbury state and wrapped base solver."""
+        w_bytes = int(self._w.nbytes) if self._w is not None else 0
+        k_lu_bytes = (
+            int(self._k_lu[0].nbytes + self._k_lu[1].nbytes)
+            if self._k_lu is not None
+            else 0
+        )
+        update_bytes = 0
+        if self._update is not None:
+            for buf in (
+                self._update.u,
+                self._update.v,
+                self._update._c,
+                self._update._c_inv,
+            ):
+                if buf is None:
+                    continue
+                if sparse.issparse(buf):
+                    update_bytes += int(buf.data.nbytes)
+                    if hasattr(buf, "indices"):
+                        update_bytes += int(buf.indices.nbytes)
+                    if hasattr(buf, "indptr"):
+                        update_bytes += int(buf.indptr.nbytes)
+                    if hasattr(buf, "row"):
+                        update_bytes += int(buf.row.nbytes + buf.col.nbytes)
+                elif hasattr(buf, "nbytes"):
+                    update_bytes += int(buf.nbytes)
+
+        return {
+            "rank": self.rank,
+            "w_bytes": w_bytes,
+            "k_lu_bytes": k_lu_bytes,
+            "update_bytes": update_bytes,
+            "total_woodbury_bytes": w_bytes + k_lu_bytes + update_bytes,
+            "base_solver_info": self.base_solver.get_factorization_info(),
+        }
 
     def close(self) -> None:
         """Releases Woodbury state and closes the wrapped base solver."""

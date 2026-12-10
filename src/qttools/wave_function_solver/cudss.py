@@ -51,20 +51,30 @@ try:
             ("name", ctypes.c_char * NAME_LEN),
         ]
 
-    _live = {}
+    _live: dict[int, tuple[object, int]] = {}
+    _cudss_current_bytes: int = 0
+    _cudss_peak_bytes: int = 0
 
     def _alloc(ctx, ptr_out, size, stream):
+        global _cudss_current_bytes, _cudss_peak_bytes
         try:
+            nbytes = int(size)
             with cp.cuda.ExternalStream(stream or 0):
-                mem = cp.cuda.alloc(size)
-            _live[mem.ptr] = mem
+                mem = cp.cuda.alloc(nbytes)
+            _live[mem.ptr] = (mem, nbytes)
+            _cudss_current_bytes += nbytes
+            if _cudss_current_bytes > _cudss_peak_bytes:
+                _cudss_peak_bytes = _cudss_current_bytes
             ptr_out[0] = mem.ptr
             return 0
         except Exception:
             return 1
 
     def _free(ctx, ptr, size, stream):
-        _live.pop(ptr, None)
+        global _cudss_current_bytes
+        entry = _live.pop(ptr, None)
+        if entry is not None:
+            _cudss_current_bytes = max(0, _cudss_current_bytes - entry[1])
         return 0
 
     # If the callbacks are garbage collected, cuDSS will crash.
@@ -73,9 +83,13 @@ try:
     cudss_available = True
 
 except ImportError:
+    _cudss_current_bytes = 0
+    _cudss_peak_bytes = 0
     cudss_available = False
 
+
 import os
+from typing import Any
 
 import numpy as np
 from mpi4py import MPI
@@ -94,6 +108,17 @@ from qttools.wave_function_solver.solver import (
 )
 
 profiler = Profiler()
+
+
+def get_cudss_memory_usage() -> tuple[int, int]:
+    """Returns ``(current_bytes, peak_bytes)`` allocated via cuDSS's device handler."""
+    return int(_cudss_current_bytes), int(_cudss_peak_bytes)
+
+
+def reset_cudss_peak_memory() -> None:
+    """Resets the cuDSS device handler peak counter to the current live usage."""
+    global _cudss_peak_bytes
+    _cudss_peak_bytes = _cudss_current_bytes
 
 
 class cuDSS(WFSolver):
@@ -453,3 +478,51 @@ class cuDSS(WFSolver):
                         cudss.matrix_destroy(handle)
 
             return x.reshape(b_shape)
+
+    def get_factorization_info(self) -> dict[str, Any]:
+        """Returns factorization metadata, LU fill-in, and cuDSS memory estimates."""
+        info = super().get_factorization_info()
+        if (
+            not self.is_analyzed
+            or self._solver_handle is None
+            or self._solver_data is None
+        ):
+            return info
+
+        size_written = np.zeros(1, dtype=np.uint64)
+
+        try:
+            lu_nnz_arr = np.zeros(1, dtype=np.int64)
+            cudss.data_get(
+                self._solver_handle,
+                self._solver_data,
+                cudss.DataParam.LU_NNZ,
+                lu_nnz_arr.ctypes.data,
+                lu_nnz_arr.nbytes,
+                size_written.ctypes.data,
+            )
+            lu_nnz = int(lu_nnz_arr[0])
+            if lu_nnz >= 0:
+                info["lu_nnz"] = lu_nnz
+                info["lu_values_bytes"] = lu_nnz * int(self.matrix_dtype.itemsize)
+        except Exception:
+            pass
+
+        try:
+            mem_estimates = np.zeros(16, dtype=np.int64)
+            cudss.data_get(
+                self._solver_handle,
+                self._solver_data,
+                cudss.DataParam.MEMORY_ESTIMATES,
+                mem_estimates.ctypes.data,
+                mem_estimates.nbytes,
+                size_written.ctypes.data,
+            )
+            info["cudss_perm_dev_bytes"] = max(0, int(mem_estimates[0]))
+            info["cudss_peak_dev_bytes"] = max(0, int(mem_estimates[1]))
+            info["cudss_perm_host_bytes"] = max(0, int(mem_estimates[2]))
+            info["cudss_peak_host_bytes"] = max(0, int(mem_estimates[3]))
+        except Exception:
+            pass
+
+        return info

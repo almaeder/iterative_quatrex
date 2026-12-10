@@ -6,7 +6,7 @@ import csv
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,12 @@ from generate import (  # noqa: E402, F401
     BenchmarkSystem,
     expand_lattice,
     read_periodicity,
+)
+from memory_tracker import (  # noqa: E402
+    GMRESMemoryEstimate,
+    estimate_gmres_memory,
+    reduce_max_sum_int,
+    track_phase_memory,
 )
 
 DEFAULT_OUTPUT_ROOT = _BENCHMARK_DIR.parent / "dev" / "benchmarks"
@@ -172,6 +178,20 @@ class SolveResult:
     t_analyze: float = 0.0
     t_factorize: float = 0.0
     reanalyzed: bool = False
+    mem_solve_peak_max: int = 0
+    mem_solve_peak_sum: int = 0
+    mem_solve_after_max: int = 0
+    mem_solve_device_peak_max: int = 0
+    mem_solve_device_peak_sum: int = 0
+    mem_gmres_v_basis_alloc_max: int = 0
+    mem_gmres_v_basis_used_max: int = 0
+    mem_gmres_hessenberg_max: int = 0
+    mem_gmres_allgather_max: int = 0
+    mem_gmres_subspace_max: int = 0
+    mem_gmres_subspace_sum: int = 0
+    gmres_estimate: GMRESMemoryEstimate | None = None
+    mem_solve_peak_per_rank: list[int] = field(default_factory=list)
+    mem_solve_device_peak_per_rank: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -211,6 +231,42 @@ class BenchmarkRow:
     restart: int = 100
     maxiter: int = 100
     reanalyze: bool = False
+    # Factorization annotations (subdomain direct solver)
+    solver_dtype: str = ""
+    solver_property: str = ""
+    solver_view: str = ""
+    solver_is_complex: bool = False
+    n_local_domains_max: int = 0
+    sub_nnz_global: int = 0
+    lu_nnz_global: int = 0
+    fill_in_ratio: float = float("nan")
+    woodbury_rank_sum: int = 0
+    # GPU memory breakdown (GiB, max per rank unless *_sum_gib)
+    mem_baseline_outside_gib: float = float("nan")
+    mem_static_system_gib: float = float("nan")
+    mem_static_partition_gib: float = float("nan")
+    mem_assembled_a_gib: float = float("nan")
+    mem_assembled_rhs_gib: float = float("nan")
+    mem_analyze_peak_gib: float = float("nan")
+    mem_after_analyze_gib: float = float("nan")
+    mem_factor_peak_gib: float = float("nan")
+    mem_after_factor_gib: float = float("nan")
+    mem_submatrices_gib: float = float("nan")
+    mem_cudss_live_gib: float = float("nan")
+    mem_cudss_perm_est_gib: float = float("nan")
+    mem_woodbury_gib: float = float("nan")
+    mem_gmres_peak_gib: float = float("nan")
+    mem_gmres_v_basis_alloc_gib: float = float("nan")
+    mem_gmres_v_basis_used_gib: float = float("nan")
+    mem_gmres_subspace_gib: float = float("nan")
+    mem_gmres_subspace_sum_gib: float = float("nan")
+    mem_peak_pool_max_gib: float = float("nan")
+    mem_peak_pool_sum_gib: float = float("nan")
+    mem_peak_device_max_gib: float = float("nan")
+    mem_peak_device_sum_gib: float = float("nan")
+    mem_peak_pool_per_rank_gib: str = ""
+    mem_peak_device_per_rank_gib: str = ""
+    mem_after_factor_per_rank_gib: str = ""
 
 
 CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
@@ -288,6 +344,31 @@ class DirectBenchmarkRow:
     t_total: float
     max_rel_res: float
     reanalyze: bool = False
+    # Factorization annotations
+    matrix_is_complex: bool = False
+    nnz_global: int = 0
+    lu_nnz_global: int = 0
+    fill_in_ratio: float = float("nan")
+    # GPU memory breakdown (GiB, max per rank unless *_sum_gib)
+    mem_baseline_outside_gib: float = float("nan")
+    mem_static_system_gib: float = float("nan")
+    mem_assembled_a_gib: float = float("nan")
+    mem_assembled_rhs_gib: float = float("nan")
+    mem_analyze_peak_gib: float = float("nan")
+    mem_after_analyze_gib: float = float("nan")
+    mem_factor_peak_gib: float = float("nan")
+    mem_after_factor_gib: float = float("nan")
+    mem_cudss_live_gib: float = float("nan")
+    mem_cudss_perm_est_gib: float = float("nan")
+    mem_cudss_peak_est_gib: float = float("nan")
+    mem_solve_peak_gib: float = float("nan")
+    mem_peak_pool_max_gib: float = float("nan")
+    mem_peak_pool_sum_gib: float = float("nan")
+    mem_peak_device_max_gib: float = float("nan")
+    mem_peak_device_sum_gib: float = float("nan")
+    mem_peak_pool_per_rank_gib: str = ""
+    mem_peak_device_per_rank_gib: str = ""
+    mem_after_factor_per_rank_gib: str = ""
 
 
 DIRECT_CSV_FIELDNAMES = [f.name for f in fields(DirectBenchmarkRow)]
@@ -487,6 +568,7 @@ def solve_energy_point(
     t_assemble: float = 0.0,
     profiler: Profiler | None = None,
     log_memory: bool = False,
+    track_memory: bool = True,
 ) -> SolveResult:
     """Solves ``A X = B`` with distributed Block GMRES for one energy point.
 
@@ -496,10 +578,24 @@ def solve_energy_point(
     """
     sync_and_barrier(subcomm)
     t1 = time.perf_counter()
-    if profiler is not None:
-        with profiler.profile_range(
-            f"gmres_solve, energy={energy}", level="default", comm=subcomm
-        ):
+    with track_phase_memory(subcomm, enable_hook=track_memory) as mem_solve:
+        if profiler is not None:
+            with profiler.profile_range(
+                f"gmres_solve, energy={energy}", level="default", comm=subcomm
+            ):
+                _, info, history, col_residuals = gmres(
+                    a_mat,
+                    rhs,
+                    rtol=rtol,
+                    restart=restart,
+                    maxiter=maxiter,
+                    M=precond,
+                    precond_side="right",
+                    debug=True,
+                    chunk_size=chunk_size,
+                    comm=subcomm,
+                )
+        else:
             _, info, history, col_residuals = gmres(
                 a_mat,
                 rhs,
@@ -512,19 +608,6 @@ def solve_energy_point(
                 chunk_size=chunk_size,
                 comm=subcomm,
             )
-    else:
-        _, info, history, col_residuals = gmres(
-            a_mat,
-            rhs,
-            rtol=rtol,
-            restart=restart,
-            maxiter=maxiter,
-            M=precond,
-            precond_side="right",
-            debug=True,
-            chunk_size=chunk_size,
-            comm=subcomm,
-        )
     sync_and_barrier(subcomm)
     t_solve = max_time_across_ranks(time.perf_counter() - t1, subcomm)
 
@@ -534,6 +617,7 @@ def solve_energy_point(
             only_zero_rank=True,
         )
 
+    n_local_rows = int(rhs.shape[0])
     n_cols = int(rhs.shape[1])
     if n_cols > 0:
         rhs_norms = distributed_col_norms(rhs, subcomm)
@@ -552,6 +636,43 @@ def solve_energy_point(
         chunk_iters = []
         max_iters = 0
         total_matvecs = 0
+
+    dtypes = [rhs.dtype]
+    if hasattr(a_mat, "dtype"):
+        dtypes.append(a_mat.dtype)
+    if precond is not None and hasattr(precond, "dtype"):
+        dtypes.append(precond.dtype)
+    gmres_dtype = xp.result_type(*dtypes)
+
+    gmres_est_local = estimate_gmres_memory(
+        n_local=n_local_rows,
+        n_global=n_global_rows,
+        rhs_cols=n_cols,
+        chunk_size=chunk_size,
+        restart=restart,
+        max_iters=max_iters,
+        dtype=gmres_dtype,
+        n_ranks=subcomm.size if subcomm is not None else 1,
+    )
+    v_alloc_max, _ = reduce_max_sum_int(gmres_est_local.v_basis_alloc_bytes, subcomm)
+    v_used_max, _ = reduce_max_sum_int(gmres_est_local.v_basis_used_bytes, subcomm)
+    hess_max, _ = reduce_max_sum_int(gmres_est_local.hessenberg_bytes, subcomm)
+    ag_max, _ = reduce_max_sum_int(gmres_est_local.allgather_bytes, subcomm)
+    sub_max, sub_sum = reduce_max_sum_int(gmres_est_local.total_subspace_bytes, subcomm)
+    gmres_est_max = GMRESMemoryEstimate(
+        effective_chunk_size=gmres_est_local.effective_chunk_size,
+        dtype=gmres_est_local.dtype,
+        itemsize=gmres_est_local.itemsize,
+        v_basis_alloc_bytes=v_alloc_max,
+        v_basis_used_bytes=v_used_max,
+        hessenberg_bytes=hess_max,
+        sol_rhs_bytes=gmres_est_local.sol_rhs_bytes,
+        allgather_bytes=ag_max,
+        total_subspace_bytes=sub_max,
+    )
+
+    solve_stats = mem_solve.stats
+    assert solve_stats is not None
 
     del history, col_residuals
     free_mempool()
@@ -573,4 +694,18 @@ def solve_energy_point(
         t_analyze=float(t_analyze),
         t_factorize=float(t_factorize),
         reanalyzed=bool(reanalyzed),
+        mem_solve_peak_max=solve_stats.pool_peak_max,
+        mem_solve_peak_sum=solve_stats.pool_peak_sum,
+        mem_solve_after_max=solve_stats.after.pool_used_max,
+        mem_solve_device_peak_max=solve_stats.device_peak_max,
+        mem_solve_device_peak_sum=solve_stats.device_peak_sum,
+        mem_gmres_v_basis_alloc_max=v_alloc_max,
+        mem_gmres_v_basis_used_max=v_used_max,
+        mem_gmres_hessenberg_max=hess_max,
+        mem_gmres_allgather_max=ag_max,
+        mem_gmres_subspace_max=sub_max,
+        mem_gmres_subspace_sum=sub_sum,
+        gmres_estimate=gmres_est_max,
+        mem_solve_peak_per_rank=solve_stats.pool_peak_per_rank,
+        mem_solve_device_peak_per_rank=solve_stats.device_peak_per_rank,
     )

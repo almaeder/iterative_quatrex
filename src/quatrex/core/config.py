@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 import warnings
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import numba as nb
 import numpy as np
@@ -528,6 +528,7 @@ class SolverConfig(BaseModel):
         "petsc",
         "thomas",
         "auto",
+        "strumpack",
     ] = "auto"
     """The direct solver to use in `wf` simulations.
 
@@ -590,6 +591,7 @@ class SolverConfig(BaseModel):
                 self.petsc_options["pc_factor_mat_solver_type"] = "superlu_dist"
 
         return self
+
 
 class OBCConfig(BaseModel):
     r"""Options for open-boundary conditions (OBCs).

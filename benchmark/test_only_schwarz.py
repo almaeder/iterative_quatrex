@@ -27,6 +27,17 @@ from common import (
     timed_factorize,
 )
 from generate import BenchmarkSystem
+from memory_tracker import (
+    bytes_to_gib,
+    elementwise_max_ranks,
+    estimate_sparse_bytes,
+    format_count,
+    format_rank_gib,
+    print_schwarz_memory_summary,
+    reduce_max_sum_int,
+    snapshot_memory,
+    track_phase_memory,
+)
 from plot_results import format_obc_tag, format_schwarz_options_tag, generate_plots
 
 from qtmg.schwarz.schwarz import SchwarzPreconditioner
@@ -68,6 +79,7 @@ def run_benchmark(
     save_plots: bool = True,
     save_partition_plots: bool = True,
     log_memory: bool = False,
+    track_memory: bool = True,
 ) -> Path | None:
     """Runs the distributed Schwarz + Block GMRES benchmark for a single device.
 
@@ -147,6 +159,9 @@ def run_benchmark(
         flush=True,
     )
 
+    free_mempool()
+    snap_baseline_local = snapshot_memory(None)
+
     system = BenchmarkSystem.from_config(
         device_dir,
         low_rank_obc=low_rank_obc,
@@ -154,6 +169,15 @@ def run_benchmark(
     )
     subcomm = system.comm
     backend = xp.__name__
+
+    free_mempool()
+    sync_and_barrier(subcomm)
+    baseline_outside_max, _ = reduce_max_sum_int(
+        snap_baseline_local.outside_pool, subcomm
+    )
+    snap_static_sys = snapshot_memory(subcomm)
+    static_system_max = snap_static_sys.pool_used_max
+    static_system_sum = snap_static_sys.pool_used_sum
 
     device_out_dir = Path(output_dir) / system.name
     if comm.rank == 0:
@@ -207,6 +231,11 @@ def run_benchmark(
             partition_configs.append(
                 (overlap, domain_size, partitions, overlapping, redistributor)
             )
+
+    free_mempool()
+    sync_and_barrier(subcomm)
+    snap_static_part = snapshot_memory(subcomm)
+    static_partition_max = max(0, snap_static_part.pool_used_max - static_system_max)
 
     if n_samples < 1:
         raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
@@ -300,6 +329,12 @@ def run_benchmark(
                             system_matrix_is_real=system.system_matrix_is_real,
                             precond_is_complex=precond_is_complex,
                         )
+                        a_bytes_max, _ = reduce_max_sum_int(
+                            estimate_sparse_bytes(a_mat), subcomm
+                        )
+                        rhs_bytes_max, _ = reduce_max_sum_int(
+                            estimate_sparse_bytes(rhs_work), subcomm
+                        )
 
                         if not warmed_up:
                             with SchwarzPreconditioner(
@@ -342,47 +377,148 @@ def run_benchmark(
                         # analysis samples beforehand on the first valid energy point,
                         # leaving precond analyzed after the final sample.
                         analyze_times: list[float] | None = None
+                        analyze_mem_samples: (
+                            list[tuple[int, int, int, int, int, list[int], list[int]]]
+                            | None
+                        ) = None
                         if not reanalyze and not precond.is_analyzed:
                             analyze_times = []
+                            analyze_mem_samples = []
                             for sample_idx in range(n_samples):
                                 if sample_idx > 0:
                                     precond.reset()
-                                t_an = timed_analyze(
-                                    precond,
-                                    a_mat,
-                                    subcomm=subcomm,
-                                    profiler=profiler,
-                                    label=f"schwarz analyze, energy={energy}",
-                                )
+                                with track_phase_memory(
+                                    subcomm, enable_hook=track_memory
+                                ) as mem_an:
+                                    t_an = timed_analyze(
+                                        precond,
+                                        a_mat,
+                                        subcomm=subcomm,
+                                        profiler=profiler,
+                                        label=f"schwarz analyze, energy={energy}",
+                                    )
+                                assert mem_an.stats is not None
                                 analyze_times.append(t_an)
+                                analyze_mem_samples.append(
+                                    (
+                                        mem_an.stats.pool_peak_max,
+                                        mem_an.stats.pool_peak_sum,
+                                        mem_an.stats.after.pool_used_max,
+                                        mem_an.stats.device_peak_max,
+                                        mem_an.stats.device_peak_sum,
+                                        mem_an.stats.pool_peak_per_rank,
+                                        mem_an.stats.device_peak_per_rank,
+                                    )
+                                )
 
                         for sample_idx in range(n_samples):
                             if reanalyze:
                                 if precond.is_analyzed:
                                     precond.reset()
-                                t_analyze = timed_analyze(
+                                with track_phase_memory(
+                                    subcomm, enable_hook=track_memory
+                                ) as mem_an:
+                                    t_analyze = timed_analyze(
+                                        precond,
+                                        a_mat,
+                                        subcomm=subcomm,
+                                        profiler=profiler,
+                                        label=f"schwarz analyze, energy={energy}",
+                                    )
+                                assert mem_an.stats is not None
+                                an_peak_max = mem_an.stats.pool_peak_max
+                                an_peak_sum = mem_an.stats.pool_peak_sum
+                                after_an_max = mem_an.stats.after.pool_used_max
+                                an_dev_max = mem_an.stats.device_peak_max
+                                an_dev_sum = mem_an.stats.device_peak_sum
+                                an_pool_ranks = mem_an.stats.pool_peak_per_rank
+                                an_dev_ranks = mem_an.stats.device_peak_per_rank
+                                did_analyze = True
+                            elif (
+                                analyze_times is not None
+                                and analyze_mem_samples is not None
+                            ):
+                                t_analyze = analyze_times[sample_idx]
+                                (
+                                    an_peak_max,
+                                    an_peak_sum,
+                                    after_an_max,
+                                    an_dev_max,
+                                    an_dev_sum,
+                                    an_pool_ranks,
+                                    an_dev_ranks,
+                                ) = analyze_mem_samples[sample_idx]
+                                did_analyze = True
+                            else:
+                                t_analyze = 0.0
+                                snap_pre_fac = snapshot_memory(subcomm)
+                                an_peak_max = 0
+                                an_peak_sum = 0
+                                after_an_max = snap_pre_fac.pool_used_max
+                                an_dev_max = 0
+                                an_dev_sum = 0
+                                an_pool_ranks = [0] * subcomm.size
+                                an_dev_ranks = [0] * subcomm.size
+                                did_analyze = False
+
+                            with track_phase_memory(
+                                subcomm, enable_hook=track_memory
+                            ) as mem_fac:
+                                t_factorize = timed_factorize(
                                     precond,
                                     a_mat,
                                     subcomm=subcomm,
                                     profiler=profiler,
-                                    label=f"schwarz analyze, energy={energy}",
+                                    label=f"schwarz factorize, energy={energy}",
                                 )
-                                did_analyze = True
-                            elif analyze_times is not None:
-                                t_analyze = analyze_times[sample_idx]
-                                did_analyze = True
-                            else:
-                                t_analyze = 0.0
-                                did_analyze = False
-
-                            t_factorize = timed_factorize(
-                                precond,
-                                a_mat,
-                                subcomm=subcomm,
-                                profiler=profiler,
-                                label=f"schwarz factorize, energy={energy}",
-                            )
+                            assert mem_fac.stats is not None
+                            fac_peak_max = mem_fac.stats.pool_peak_max
+                            fac_peak_sum = mem_fac.stats.pool_peak_sum
+                            after_fac_max = mem_fac.stats.after.pool_used_max
+                            cudss_live_max = mem_fac.stats.after.cudss_live_max
+                            fac_dev_max = mem_fac.stats.device_peak_max
+                            fac_dev_sum = mem_fac.stats.device_peak_sum
+                            fac_pool_ranks = mem_fac.stats.pool_peak_per_rank
+                            fac_dev_ranks = mem_fac.stats.device_peak_per_rank
+                            after_fac_ranks = mem_fac.stats.after.pool_used_per_rank
                             t_pre = t_analyze + t_factorize
+
+                            precond_mem = precond.get_memory_info()
+                            n_local_doms_max, _ = reduce_max_sum_int(
+                                int(precond_mem["n_local_domains"]), subcomm
+                            )
+                            _, sub_nnz_global = reduce_max_sum_int(
+                                int(precond_mem["submatrix_nnz_sum"]), subcomm
+                            )
+                            submatrices_max, _ = reduce_max_sum_int(
+                                int(precond_mem["submatrix_bytes"]), subcomm
+                            )
+                            woodbury_max, _ = reduce_max_sum_int(
+                                int(precond_mem["woodbury_total_bytes"]), subcomm
+                            )
+                            _, woodbury_rank_sum = reduce_max_sum_int(
+                                int(precond_mem["woodbury_rank_sum"]), subcomm
+                            )
+                            if precond_mem["lu_nnz_sum"] is not None:
+                                _, lu_nnz_global = reduce_max_sum_int(
+                                    int(precond_mem["lu_nnz_sum"]), subcomm
+                                )
+                                fill_in_ratio = (
+                                    lu_nnz_global / sub_nnz_global
+                                    if sub_nnz_global > 0
+                                    else float("nan")
+                                )
+                            else:
+                                lu_nnz_global = 0
+                                fill_in_ratio = float("nan")
+
+                            if precond_mem["cudss_perm_dev_bytes_sum"] is not None:
+                                cudss_perm_est_max, _ = reduce_max_sum_int(
+                                    int(precond_mem["cudss_perm_dev_bytes_sum"]),
+                                    subcomm,
+                                )
+                            else:
+                                cudss_perm_est_max = None
 
                             if log_memory and sample_idx == 0:
                                 print_memory_usage(
@@ -409,6 +545,38 @@ def run_benchmark(
                                     t_assemble=t_assemble,
                                     profiler=profiler,
                                     log_memory=log_memory and sample_idx == 0,
+                                    track_memory=track_memory,
+                                )
+
+                                peak_pool_per_rank = elementwise_max_ranks(
+                                    an_pool_ranks,
+                                    fac_pool_ranks,
+                                    res.mem_solve_peak_per_rank,
+                                )
+                                peak_dev_per_rank = elementwise_max_ranks(
+                                    an_dev_ranks,
+                                    fac_dev_ranks,
+                                    res.mem_solve_device_peak_per_rank,
+                                )
+                                peak_pool_max = max(
+                                    an_peak_max,
+                                    fac_peak_max,
+                                    res.mem_solve_peak_max,
+                                )
+                                peak_pool_sum = max(
+                                    an_peak_sum,
+                                    fac_peak_sum,
+                                    res.mem_solve_peak_sum,
+                                )
+                                peak_dev_max = max(
+                                    an_dev_max,
+                                    fac_dev_max,
+                                    res.mem_solve_device_peak_max,
+                                )
+                                peak_dev_sum = max(
+                                    an_dev_sum,
+                                    fac_dev_sum,
+                                    res.mem_solve_device_peak_sum,
                                 )
 
                                 row = BenchmarkRow(
@@ -455,6 +623,68 @@ def run_benchmark(
                                     restart=restart,
                                     maxiter=maxiter,
                                     reanalyze=reanalyze,
+                                    solver_dtype=str(precond_mem["solver_dtype"]),
+                                    solver_property=str(precond_mem["solver_property"]),
+                                    solver_view=str(precond_mem["solver_view"]),
+                                    solver_is_complex=bool(
+                                        precond_mem["solver_is_complex"]
+                                    ),
+                                    n_local_domains_max=n_local_doms_max,
+                                    sub_nnz_global=sub_nnz_global,
+                                    lu_nnz_global=lu_nnz_global,
+                                    fill_in_ratio=fill_in_ratio,
+                                    woodbury_rank_sum=woodbury_rank_sum,
+                                    mem_baseline_outside_gib=bytes_to_gib(
+                                        baseline_outside_max
+                                    ),
+                                    mem_static_system_gib=bytes_to_gib(
+                                        static_system_max
+                                    ),
+                                    mem_static_partition_gib=bytes_to_gib(
+                                        static_partition_max
+                                    ),
+                                    mem_assembled_a_gib=bytes_to_gib(a_bytes_max),
+                                    mem_assembled_rhs_gib=bytes_to_gib(rhs_bytes_max),
+                                    mem_analyze_peak_gib=bytes_to_gib(an_peak_max),
+                                    mem_after_analyze_gib=bytes_to_gib(after_an_max),
+                                    mem_factor_peak_gib=bytes_to_gib(fac_peak_max),
+                                    mem_after_factor_gib=bytes_to_gib(after_fac_max),
+                                    mem_submatrices_gib=bytes_to_gib(submatrices_max),
+                                    mem_cudss_live_gib=bytes_to_gib(cudss_live_max),
+                                    mem_cudss_perm_est_gib=(
+                                        bytes_to_gib(cudss_perm_est_max)
+                                        if cudss_perm_est_max is not None
+                                        else float("nan")
+                                    ),
+                                    mem_woodbury_gib=bytes_to_gib(woodbury_max),
+                                    mem_gmres_peak_gib=bytes_to_gib(
+                                        res.mem_solve_peak_max
+                                    ),
+                                    mem_gmres_v_basis_alloc_gib=bytes_to_gib(
+                                        res.mem_gmres_v_basis_alloc_max
+                                    ),
+                                    mem_gmres_v_basis_used_gib=bytes_to_gib(
+                                        res.mem_gmres_v_basis_used_max
+                                    ),
+                                    mem_gmres_subspace_gib=bytes_to_gib(
+                                        res.mem_gmres_subspace_max
+                                    ),
+                                    mem_gmres_subspace_sum_gib=bytes_to_gib(
+                                        res.mem_gmres_subspace_sum
+                                    ),
+                                    mem_peak_pool_max_gib=bytes_to_gib(peak_pool_max),
+                                    mem_peak_pool_sum_gib=bytes_to_gib(peak_pool_sum),
+                                    mem_peak_device_max_gib=bytes_to_gib(peak_dev_max),
+                                    mem_peak_device_sum_gib=bytes_to_gib(peak_dev_sum),
+                                    mem_peak_pool_per_rank_gib=format_rank_gib(
+                                        peak_pool_per_rank
+                                    ),
+                                    mem_peak_device_per_rank_gib=format_rank_gib(
+                                        peak_dev_per_rank
+                                    ),
+                                    mem_after_factor_per_rank_gib=format_rank_gib(
+                                        after_fac_ranks
+                                    ),
                                 )
                                 append_result_csv(csv_path, row)
 
@@ -464,12 +694,18 @@ def run_benchmark(
                                         if n_samples > 1
                                         else ""
                                     )
+                                    fill_str = (
+                                        f" lu_nnz={format_count(lu_nnz_global)} ({fill_in_ratio:.2f}x)"
+                                        if lu_nnz_global > 0
+                                        else ""
+                                    )
                                     print(
                                         f"[{system.name} | {backend} r={subcomm.size} "
                                         f"obc={obc_tag}] E={res.energy:.3f} eV{sample_str} | "
                                         f"splits={partitions} ov={overlap} cap={cap_val} "
                                         f"chunk={chunk_size} | "
                                         f"A={xp.dtype(a_mat.dtype)} M={xp.dtype(precond_dtype)} "
+                                        f"sub={precond_mem['solver_dtype']}/{precond_mem['solver_view']}{fill_str} "
                                         f"rhs_cols={res.rhs_cols} converged={res.converged} "
                                         f"chunk_iters={res.chunk_iters} "
                                         f"max_iters={res.max_iters} "
@@ -478,8 +714,62 @@ def run_benchmark(
                                         f"(asm={res.t_assemble:.2f}s, "
                                         f"analyze={res.t_analyze:.2f}s, "
                                         f"fact={res.t_factorize:.2f}s, "
-                                        f"solve={res.t_solve:.2f}s)",
+                                        f"solve={res.t_solve:.2f}s) | "
+                                        f"peak_pool={bytes_to_gib(peak_pool_max):.2f}GiB/GPU "
+                                        f"({bytes_to_gib(peak_pool_sum):.2f}GiB sum, "
+                                        f"gmres_sub={bytes_to_gib(res.mem_gmres_subspace_max):.2f}GiB)",
                                         flush=True,
+                                    )
+
+                                if (
+                                    log_memory
+                                    and sample_idx == 0
+                                    and res.gmres_estimate is not None
+                                ):
+                                    print_schwarz_memory_summary(
+                                        device=system.name,
+                                        energy=res.energy,
+                                        n_ranks=subcomm.size,
+                                        partitions=partitions,
+                                        n_domains=overlapping.n_domains,
+                                        n_local_domains_max=n_local_doms_max,
+                                        solver_dtype=str(precond_mem["solver_dtype"]),
+                                        solver_property=str(
+                                            precond_mem["solver_property"]
+                                        ),
+                                        solver_view=str(precond_mem["solver_view"]),
+                                        precond_dtype=str(xp.dtype(precond_dtype)),
+                                        sub_nnz_global=sub_nnz_global,
+                                        lu_nnz_global=(
+                                            lu_nnz_global if lu_nnz_global > 0 else None
+                                        ),
+                                        fill_in_ratio=fill_in_ratio,
+                                        woodbury_rank_sum=woodbury_rank_sum,
+                                        rhs_cols=res.rhs_cols,
+                                        chunk_size=chunk_size,
+                                        restart=restart,
+                                        max_iters=res.max_iters,
+                                        mem_baseline_outside_max=baseline_outside_max,
+                                        mem_static_system_max=static_system_max,
+                                        mem_static_system_sum=static_system_sum,
+                                        mem_static_partition_max=static_partition_max,
+                                        mem_a_max=a_bytes_max,
+                                        mem_rhs_max=rhs_bytes_max,
+                                        mem_analyze_peak_max=an_peak_max,
+                                        mem_after_analyze_max=after_an_max,
+                                        mem_factor_peak_max=fac_peak_max,
+                                        mem_after_factor_max=after_fac_max,
+                                        mem_submatrices_max=submatrices_max,
+                                        mem_cudss_live_max=cudss_live_max,
+                                        mem_cudss_perm_est_max=cudss_perm_est_max,
+                                        mem_woodbury_max=woodbury_max,
+                                        mem_gmres_peak_max=res.mem_solve_peak_max,
+                                        gmres_est_max=res.gmres_estimate,
+                                        mem_gmres_subspace_sum=res.mem_gmres_subspace_sum,
+                                        mem_peak_pool_max=peak_pool_max,
+                                        mem_peak_pool_sum=peak_pool_sum,
+                                        mem_peak_device_max=peak_dev_max,
+                                        mem_peak_device_sum=peak_dev_sum,
                                     )
 
                     free_mempool()
@@ -616,6 +906,11 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-partition-plot", action="store_true")
     parser.add_argument("--log-memory", action="store_true")
+    parser.add_argument(
+        "--no-memory-profile",
+        action="store_true",
+        help="Disable CuPy PeakMemoryHook during timed phases.",
+    )
     return parser.parse_args()
 
 
@@ -629,9 +924,18 @@ if __name__ == "__main__":
         # Path(
         #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
         # ),
+        # Path(
+        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
+        # ),
         Path(
-            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        # ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
+        # ),
     ]
     energies = (
         args.energies
@@ -662,4 +966,5 @@ if __name__ == "__main__":
             save_plots=not args.no_plot,
             save_partition_plots=not args.no_partition_plot,
             log_memory=args.log_memory,
+            track_memory=not args.no_memory_profile,
         )
