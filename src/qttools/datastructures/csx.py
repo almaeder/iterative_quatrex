@@ -552,6 +552,18 @@ class CSX:
                 self.row_ind, xp.arange(self.num_rows + 1)
             ).astype(self.index_type)
 
+        if xp.issubdtype(self.dtype, xp.floating) and xp.iscomplexobj(other):
+            is_1d = other.ndim == 1
+            other_2d = other[:, None] if is_1d else other
+            out_dtype = xp.result_type(self.dtype, other_2d.dtype)
+            real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
+            other_real = xp.ascontiguousarray(
+                other_2d.astype(out_dtype, copy=False)
+            ).view(real_dtype)
+            out_real = self @ other_real
+            out = xp.ascontiguousarray(out_real, dtype=real_dtype).view(out_dtype)
+            return out[..., 0] if is_1d else out
+
         out = xp.empty(
             self.local_stack_shape + (self.num_rows,) + other.shape[1:],
             dtype=xp.result_type(self.dtype, other.dtype),

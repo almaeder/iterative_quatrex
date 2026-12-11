@@ -240,6 +240,8 @@ class BenchmarkRow:
     restart: int = 100
     maxiter: int = 100
     reanalyze: bool = False
+    split_contacts: bool = False
+    split_reflected: bool = False
     # Factorization annotations (subdomain direct solver)
     solver_dtype: str = ""
     solver_property: str = ""
@@ -604,6 +606,7 @@ def solve_energy_point(
     reanalyzed: bool = False,
     t_assemble: float = 0.0,
     recover_system: BenchmarkSystem | None = None,
+    rhs_groups: list[np.ndarray] | None = None,
     profiler: Profiler | None = None,
     log_memory: bool = False,
     track_memory: bool = True,
@@ -615,14 +618,41 @@ def solve_energy_point(
     reused across multiple ``chunk_size`` runs. When ``recover_system`` is
     provided and ``recover_system.low_rank_obc`` is ``True``, also runs and
     times the final Woodbury wavefunction recovery step matching ``QTBM``.
+    When ``rhs_groups`` is provided, each column group is solved in its own
+    ``gmres()`` call (further chunked by ``chunk_size``) and reassembled into
+    the original column order.
     """
+    dtypes = [rhs.dtype]
+    if hasattr(a_mat, "dtype"):
+        dtypes.append(a_mat.dtype)
+    if precond is not None and hasattr(precond, "dtype"):
+        dtypes.append(precond.dtype)
+    gmres_dtype = xp.result_type(*dtypes)
+
+    n_local_rows = int(rhs.shape[0])
+    n_cols = int(rhs.shape[1])
+
     sync_and_barrier(subcomm)
     t1 = time.perf_counter()
     with track_phase_memory(subcomm, enable_hook=track_memory) as mem_solve:
-        if profiler is not None:
-            with profiler.profile_range(
-                f"gmres_solve, energy={energy}", level="default", comm=subcomm
-            ):
+        if rhs_groups is None:
+            if profiler is not None:
+                with profiler.profile_range(
+                    f"gmres_solve, energy={energy}", level="default", comm=subcomm
+                ):
+                    phi, info, history, col_residuals = gmres(
+                        a_mat,
+                        rhs,
+                        rtol=rtol,
+                        restart=restart,
+                        maxiter=maxiter,
+                        M=precond,
+                        precond_side="right",
+                        debug=True,
+                        chunk_size=chunk_size,
+                        comm=subcomm,
+                    )
+            else:
                 phi, info, history, col_residuals = gmres(
                     a_mat,
                     rhs,
@@ -636,18 +666,62 @@ def solve_energy_point(
                     comm=subcomm,
                 )
         else:
-            phi, info, history, col_residuals = gmres(
-                a_mat,
-                rhs,
-                rtol=rtol,
-                restart=restart,
-                maxiter=maxiter,
-                M=precond,
-                precond_side="right",
-                debug=True,
-                chunk_size=chunk_size,
-                comm=subcomm,
-            )
+            phi = xp.empty((n_local_rows, n_cols), dtype=gmres_dtype, order="F")
+            col_residuals = xp.zeros(n_cols, dtype=xp.float64)
+            info = 0
+            group_chunk_iters: list[int] = []
+            group_total_matvecs = 0
+            for group_idx, col_idx in enumerate(rhs_groups):
+                rhs_g = xp.asfortranarray(rhs[:, col_idx])
+                if profiler is not None:
+                    with profiler.profile_range(
+                        f"gmres_solve, energy={energy}, group={group_idx}",
+                        level="default",
+                        comm=subcomm,
+                    ):
+                        phi_g, info_g, hist_g, res_g = gmres(
+                            a_mat,
+                            rhs_g,
+                            rtol=rtol,
+                            restart=restart,
+                            maxiter=maxiter,
+                            M=precond,
+                            precond_side="right",
+                            debug=True,
+                            chunk_size=chunk_size,
+                            comm=subcomm,
+                        )
+                else:
+                    phi_g, info_g, hist_g, res_g = gmres(
+                        a_mat,
+                        rhs_g,
+                        rtol=rtol,
+                        restart=restart,
+                        maxiter=maxiter,
+                        M=precond,
+                        precond_side="right",
+                        debug=True,
+                        chunk_size=chunk_size,
+                        comm=subcomm,
+                    )
+                phi[:, col_idx] = phi_g
+                col_residuals[col_idx] = res_g
+                if info_g != 0:
+                    info = info_g
+                g_cols = int(len(col_idx))
+                if g_cols > 0:
+                    step_g = (
+                        min(chunk_size, n_global_rows)
+                        if chunk_size is not None
+                        else min(g_cols, n_global_rows)
+                    )
+                    bounds_g = _balanced_chunk_bounds(g_cols, step_g)
+                    group_chunk_iters.extend(
+                        max(len(hist_g[start]) - 1, 0) for start, _ in bounds_g
+                    )
+                    group_total_matvecs += sum(max(len(h) - 1, 0) for h in hist_g)
+                del rhs_g, phi_g, hist_g, res_g
+            history = None
     sync_and_barrier(subcomm)
     t_solve = max_time_across_ranks(time.perf_counter() - t1, subcomm)
 
@@ -657,37 +731,37 @@ def solve_energy_point(
             only_zero_rank=True,
         )
 
-    n_local_rows = int(rhs.shape[0])
-    n_cols = int(rhs.shape[1])
     if n_cols > 0:
         rhs_norms = distributed_col_norms(rhs, subcomm)
         max_rel_res = float(get_host(xp.max(col_residuals / rhs_norms)))
-        step = (
-            min(chunk_size, n_global_rows)
-            if chunk_size is not None
-            else min(n_cols, n_global_rows)
-        )
-        chunk_bounds = _balanced_chunk_bounds(n_cols, step)
-        chunk_iters = [max(len(history[start]) - 1, 0) for start, _ in chunk_bounds]
-        max_iters = max(chunk_iters, default=0)
-        total_matvecs = sum(max(len(h) - 1, 0) for h in history)
+        if rhs_groups is None:
+            assert history is not None
+            step = (
+                min(chunk_size, n_global_rows)
+                if chunk_size is not None
+                else min(n_cols, n_global_rows)
+            )
+            chunk_bounds = _balanced_chunk_bounds(n_cols, step)
+            chunk_iters = [max(len(history[start]) - 1, 0) for start, _ in chunk_bounds]
+            max_iters = max(chunk_iters, default=0)
+            total_matvecs = sum(max(len(h) - 1, 0) for h in history)
+            est_rhs_cols = n_cols
+        else:
+            chunk_iters = group_chunk_iters
+            max_iters = max(chunk_iters, default=0)
+            total_matvecs = group_total_matvecs
+            est_rhs_cols = max((int(len(g)) for g in rhs_groups), default=0)
     else:
         max_rel_res = 0.0
         chunk_iters = []
         max_iters = 0
         total_matvecs = 0
-
-    dtypes = [rhs.dtype]
-    if hasattr(a_mat, "dtype"):
-        dtypes.append(a_mat.dtype)
-    if precond is not None and hasattr(precond, "dtype"):
-        dtypes.append(precond.dtype)
-    gmres_dtype = xp.result_type(*dtypes)
+        est_rhs_cols = 0
 
     gmres_est_local = estimate_gmres_memory(
         n_local=n_local_rows,
         n_global=n_global_rows,
-        rhs_cols=n_cols,
+        rhs_cols=est_rhs_cols,
         chunk_size=chunk_size,
         restart=restart,
         max_iters=max_iters,

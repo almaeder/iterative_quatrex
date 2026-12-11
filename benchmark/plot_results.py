@@ -5,12 +5,193 @@
 import argparse
 import csv
 import hashlib
+import textwrap
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+
+def _format_schwarz_settings(
+    *,
+    backend: str,
+    n_ranks: int,
+    low_rank_obc: bool,
+    woodbury_obc: bool = False,
+    woodbury_cap: bool = False,
+    woodbury_rhs_chunk_size: int | str | None = None,
+    domain_size: float | None = None,
+    partitions: str | None = None,
+    overlap: float | None = None,
+    cap_strength: float | Sequence[float] | None = None,
+    chunk_size: int | str | None = None,
+    rtol: float = 1e-6,
+    restart: int = 100,
+    maxiter: int = 100,
+    reanalyze: bool = False,
+    split_contacts: bool = False,
+    split_reflected: bool = False,
+    is_two_level: bool = False,
+    n_modes: int | None = None,
+    restriction: str | None = None,
+    two_level_mode: str | None = None,
+) -> list[tuple[str, str]]:
+    """Builds structured ``(key, value)`` metadata pairs for a Schwarz plot header."""
+    if woodbury_obc:
+        obc_mode = "full (Woodbury)"
+    elif low_rank_obc:
+        obc_mode = "low-rank"
+    else:
+        obc_mode = "full (dense)"
+
+    wb_parts = [
+        f"OBC={'on' if woodbury_obc else 'off'}",
+        f"CAP={'on' if woodbury_cap else 'off'}",
+    ]
+    if woodbury_rhs_chunk_size not in (None, "", "None"):
+        wb_parts.append(f"wchunk={woodbury_rhs_chunk_size}")
+
+    rhs_split = (
+        "contacts + reflected"
+        if split_reflected
+        else ("contacts" if split_contacts else "none")
+    )
+
+    items: list[tuple[str, str]] = [
+        ("Backend", f"{backend} ({n_ranks} rank{'s' if n_ranks != 1 else ''})"),
+        ("OBC", obc_mode),
+        ("Woodbury", ", ".join(wb_parts)),
+    ]
+    if partitions is not None:
+        dom_str = f" (dom={domain_size:g} Å)" if domain_size is not None else ""
+        items.append(("Splits", f"{partitions}{dom_str}"))
+    if overlap is not None:
+        items.append(("Overlap", f"{overlap:g} Å"))
+    if cap_strength is not None:
+        if isinstance(cap_strength, (list, tuple)):
+            cap_str = ", ".join(f"{c:g}" for c in cap_strength) + " eV"
+        else:
+            cap_str = f"{cap_strength:g} eV"
+        items.append(("CAP", cap_str))
+    if is_two_level:
+        items.append(("Two-level", f"m={n_modes}, {restriction}/{two_level_mode}"))
+    items.extend(
+        [
+            ("Chunk", str(chunk_size)),
+            ("RHS split", rhs_split),
+            (
+                "GMRES",
+                f"rtol={float(rtol):g}, rst={int(restart)}, maxit={int(maxiter)}",
+            ),
+            ("Reanalyze", "on" if reanalyze else "off"),
+        ]
+    )
+    return items
+
+
+def _format_direct_settings(
+    *,
+    solver: str,
+    backend: str,
+    n_ranks: int,
+    low_rank_obc: bool,
+    matrix_view: str,
+    reanalyze: bool,
+) -> list[tuple[str, str]]:
+    """Builds structured ``(key, value)`` metadata pairs for a direct-solver plot header."""
+    return [
+        ("Solver", solver),
+        ("Backend", f"{backend} ({n_ranks} rank{'s' if n_ranks != 1 else ''})"),
+        ("OBC", "low-rank" if low_rank_obc else "full"),
+        ("Matrix view", matrix_view),
+        ("Reanalyze", "on" if reanalyze else "off"),
+    ]
+
+
+def _wrap_settings_lines(
+    settings: Sequence[tuple[str, str]],
+    max_chars: int,
+) -> list[str]:
+    """Packs ``(key, value)`` pairs into balanced lines of at most ``max_chars`` chars."""
+    sep = "  |  "
+    tokens = [f"{k}: {v}" for k, v in settings]
+    lines: list[str] = []
+    cur = ""
+    for tok in tokens:
+        if not cur:
+            cur = tok
+        elif len(cur) + len(sep) + len(tok) <= max_chars:
+            cur = f"{cur}{sep}{tok}"
+        else:
+            lines.append(cur)
+            cur = tok
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _finalize_figure(
+    fig: plt.Figure,
+    output_path: Path,
+    *,
+    title: str,
+    settings: Sequence[tuple[str, str]] | None = None,
+) -> None:
+    """Applies a non-clipping title + optional settings box, lays out, and saves."""
+    fig_w, fig_h = fig.get_size_inches()
+    max_title_chars = max(45, int(fig_w * 9.5))
+    title_lines = textwrap.wrap(title, width=max_title_chars) or [title]
+    wrapped_title = "\n".join(title_lines)
+
+    header_lines: list[str] = []
+    if settings:
+        max_box_chars = max(55, int(fig_w * 11.5))
+        header_lines = _wrap_settings_lines(settings, max_chars=max_box_chars)
+
+    title_h = 0.28 * len(title_lines) + 0.10
+    box_h = (0.19 * len(header_lines) + 0.20) if header_lines else 0.0
+    extra_h = title_h + box_h + 0.08
+    new_h = fig_h + extra_h
+    fig.set_size_inches(fig_w, new_h, forward=True)
+
+    title_y = 1.0 - (0.08 / new_h)
+    fig.text(
+        0.5,
+        title_y,
+        wrapped_title,
+        ha="center",
+        va="top",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+
+    if header_lines:
+        box_y = 1.0 - ((title_h + 0.06) / new_h)
+        fig.text(
+            0.5,
+            box_y,
+            "\n".join(header_lines),
+            ha="center",
+            va="top",
+            fontsize=8.2,
+            family="DejaVu Sans",
+            color="#222222",
+            linespacing=1.35,
+            bbox={
+                "boxstyle": "round,pad=0.4",
+                "facecolor": "#f4f6f8",
+                "edgecolor": "#cbd2d9",
+                "linewidth": 0.8,
+            },
+        )
+
+    top_rect = max(0.5, 1.0 - (extra_h / new_h))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, top_rect))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=300, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
 
 
 def format_bool_flag(name: str, value: bool) -> str:
@@ -83,6 +264,8 @@ def format_schwarz_options_tag(
     restart: int = 100,
     maxiter: int = 100,
     reanalyze: bool = False,
+    split_contacts: bool = False,
+    split_reflected: bool = False,
     is_two_level: bool = False,
     n_modes: int | Sequence[int] | None = None,
     restriction: str | Sequence[str] | None = None,
@@ -120,6 +303,10 @@ def format_schwarz_options_tag(
             format_bool_flag("reanalyze", reanalyze),
         ]
     )
+    if split_contacts:
+        parts.append("splitc-on")
+    if split_reflected:
+        parts.append("splitr-on")
     return "_".join(parts)
 
 
@@ -180,6 +367,22 @@ def _derive_schwarz_breakdown_tag(device_rows: list[dict]) -> str:
             reanalyzes,
         ]
     )
+    if any(r.get("split_contacts", False) for r in device_rows):
+        split_c = format_sweep_values(
+            [
+                format_bool_flag("splitc", r.get("split_contacts", False))
+                for r in device_rows
+            ]
+        )
+        parts.append(split_c)
+    if any(r.get("split_reflected", False) for r in device_rows):
+        split_r = format_sweep_values(
+            [
+                format_bool_flag("splitr", r.get("split_reflected", False))
+                for r in device_rows
+            ]
+        )
+        parts.append(split_r)
     tag = "_".join(parts)
     if len(tag) > 180:
         digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:10]
@@ -317,6 +520,8 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "restart": int(raw["restart"]) if raw.get("restart", "").strip() else 100,
         "maxiter": int(raw["maxiter"]) if raw.get("maxiter", "").strip() else 100,
         "reanalyze": raw.get("reanalyze", "").strip().lower() == "true",
+        "split_contacts": _opt_bool(raw, "split_contacts", False),
+        "split_reflected": _opt_bool(raw, "split_reflected", False),
         "solver_dtype": raw.get("solver_dtype", "").strip(),
         "solver_property": raw.get("solver_property", "").strip(),
         "solver_view": raw.get("solver_view", "").strip(),
@@ -447,6 +652,7 @@ def plot_iteration_sweep(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots per-chunk GMRES iterations (boxplot + scatter) and max relative residuals."""
     if not group_rows:
@@ -504,11 +710,7 @@ def plot_iteration_sweep(
     axes[2].set_ylim(bottom=0)
     axes[2].grid()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def _aggregate_by_energy(
@@ -584,6 +786,7 @@ def plot_timing_comparison(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots Schwarz phase wall times vs. energy across CAP strengths."""
     if not rows_by_cap:
@@ -746,11 +949,7 @@ def plot_timing_comparison(
     rhs_ax.set_ylim(bottom=0)
     rhs_ax.grid()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def plot_schwarz_phase_breakdown(
@@ -758,6 +957,7 @@ def plot_schwarz_phase_breakdown(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots stacked bar charts of total and per-energy Schwarz phase times."""
     if not groups_by_label:
@@ -844,11 +1044,7 @@ def plot_schwarz_phase_breakdown(
         ax.grid(axis="y")
         ax.legend()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def plot_direct_phases(
@@ -856,6 +1052,7 @@ def plot_direct_phases(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots direct-solver analysis, factorize, solve times and RHS count vs. energy."""
     if not group_rows:
@@ -926,11 +1123,7 @@ def plot_direct_phases(
     rhs_ax.set_ylim(bottom=0)
     rhs_ax.grid()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def plot_direct_phase_breakdown(
@@ -938,6 +1131,7 @@ def plot_direct_phase_breakdown(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots stacked bar charts of total and per-energy direct-solver phase times."""
     if not groups_by_label:
@@ -1032,11 +1226,7 @@ def plot_direct_phase_breakdown(
         ax.grid(axis="y")
         ax.legend()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def _safe_val(val: float) -> float:
@@ -1049,6 +1239,7 @@ def plot_memory_vs_energy(
     is_direct: bool,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots GPU memory components and RHS column count as a function of energy."""
     mem_rows = [r for r in group_rows if r.get("has_memory", False)]
@@ -1122,11 +1313,7 @@ def plot_memory_vs_energy(
     axes[1].set_ylim(bottom=0)
     axes[1].grid()
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def plot_memory_breakdown(
@@ -1134,6 +1321,7 @@ def plot_memory_breakdown(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots stacked GPU memory breakdown (max/GPU and sum across GPUs) with fill-in tags."""
     valid_entries: list[tuple[str, str, dict]] = []
@@ -1310,11 +1498,7 @@ def plot_memory_breakdown(
     ax2.grid(axis="y")
     ax2.legend(fontsize=8)
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def plot_memory_per_rank(
@@ -1322,6 +1506,7 @@ def plot_memory_per_rank(
     *,
     title: str,
     output_path: Path,
+    settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Plots per-rank resolved GPU memory scatter (Peak Pool/Device & Post-Factorize)."""
     valid_entries: list[tuple[str, str, dict]] = []
@@ -1403,11 +1588,7 @@ def plot_memory_per_rank(
         ax.grid(True)
         ax.legend(fontsize=7.5)
 
-    fig.suptitle(title)
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300)
-    plt.close(fig)
+    _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
 def generate_plots(
@@ -1464,6 +1645,8 @@ def generate_plots(
             r["restart"],
             r["maxiter"],
             r["reanalyze"],
+            r["split_contacts"],
+            r["split_reflected"],
             r["is_two_level"],
             r["n_modes"],
             r["restriction"],
@@ -1487,6 +1670,8 @@ def generate_plots(
             r["restart"],
             r["maxiter"],
             r["reanalyze"],
+            r["split_contacts"],
+            r["split_reflected"],
             r["is_two_level"],
             r["n_modes"],
             r["restriction"],
@@ -1506,11 +1691,16 @@ def generate_plots(
                 if r["is_two_level"]
                 else ""
             )
+            split_suffix = (
+                " splitc+r"
+                if r["split_reflected"]
+                else (" splitc" if r["split_contacts"] else "")
+            )
             cfg_label = (
                 f"{r['backend']} r{r['n_ranks']} {obc_tag}\n"
                 f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']} "
                 f"chunk{r['chunk_size']} {format_bool_flag('reanalyze', r['reanalyze'])}"
-                f"{tl_suffix}"
+                f"{split_suffix}{tl_suffix}"
             )
             schwarz_by_device[r["device"]][cfg_label].append(r)
 
@@ -1532,17 +1722,13 @@ def generate_plots(
             restart,
             maxiter,
             reanalyze,
+            split_contacts,
+            split_reflected,
             is_two_level,
             n_modes,
             restriction,
             two_level_mode,
         ) = key
-        obc_tag = format_obc_tag(
-            low_rank_obc=low_rank_obc,
-            woodbury_obc=woodbury_obc,
-            woodbury_cap=woodbury_cap,
-            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
-        )
         opt_tag = format_schwarz_options_tag(
             backend=backend,
             n_ranks=n_ranks,
@@ -1558,6 +1744,8 @@ def generate_plots(
             restart=restart,
             maxiter=maxiter,
             reanalyze=reanalyze,
+            split_contacts=split_contacts,
+            split_reflected=split_reflected,
             is_two_level=is_two_level,
             n_modes=n_modes,
             restriction=restriction,
@@ -1565,22 +1753,34 @@ def generate_plots(
         )
         prefix = "two_level_iters" if is_two_level else "schwarz_iters"
         out_path = _device_dir(device) / f"{prefix}_{opt_tag}.png"
-        if is_two_level:
-            title = (
-                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
-                f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
-                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}, "
-                f"{format_bool_flag('reanalyze', reanalyze)}"
-            )
-        else:
-            title = (
-                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
-                f"splits={partitions}, ov={overlap} Å, cap={cap_strength} eV, "
-                f"chunk={chunk_size}, {format_bool_flag('reanalyze', reanalyze)}"
-            )
+        method_label = "Two-Level Schwarz" if is_two_level else "Schwarz"
+        settings = _format_schwarz_settings(
+            backend=backend,
+            n_ranks=n_ranks,
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+            domain_size=domain_size,
+            partitions=partitions,
+            overlap=overlap,
+            cap_strength=cap_strength,
+            chunk_size=chunk_size,
+            rtol=rtol,
+            restart=restart,
+            maxiter=maxiter,
+            reanalyze=reanalyze,
+            split_contacts=split_contacts,
+            split_reflected=split_reflected,
+            is_two_level=is_two_level,
+            n_modes=n_modes,
+            restriction=restriction,
+            two_level_mode=two_level_mode,
+        )
         plot_iteration_sweep(
             group_rows,
-            title=title,
+            title=f"{device} — {method_label} Iterations",
+            settings=settings,
             output_path=out_path,
         )
         written.append(out_path)
@@ -1591,7 +1791,8 @@ def generate_plots(
             plot_memory_vs_energy(
                 group_rows,
                 is_direct=False,
-                title=f"{title} — GPU Memory",
+                title=f"{device} — {method_label} GPU Memory",
+                settings=settings,
                 output_path=mem_out,
             )
             written.append(mem_out)
@@ -1613,17 +1814,14 @@ def generate_plots(
             restart,
             maxiter,
             reanalyze,
+            split_contacts,
+            split_reflected,
             is_two_level,
             n_modes,
             restriction,
             two_level_mode,
         ) = key
-        obc_tag = format_obc_tag(
-            low_rank_obc=low_rank_obc,
-            woodbury_obc=woodbury_obc,
-            woodbury_cap=woodbury_cap,
-            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
-        )
+        cap_values = sorted(rows_by_cap.keys())
         opt_tag = format_schwarz_options_tag(
             backend=backend,
             n_ranks=n_ranks,
@@ -1633,12 +1831,14 @@ def generate_plots(
             woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
             domain_size=domain_size,
             overlap=overlap,
-            cap_strength=sorted(rows_by_cap.keys()),
+            cap_strength=cap_values,
             chunk_size=chunk_size,
             rtol=rtol,
             restart=restart,
             maxiter=maxiter,
             reanalyze=reanalyze,
+            split_contacts=split_contacts,
+            split_reflected=split_reflected,
             is_two_level=is_two_level,
             n_modes=n_modes,
             restriction=restriction,
@@ -1646,22 +1846,34 @@ def generate_plots(
         )
         prefix = "two_level_timing" if is_two_level else "schwarz_timing"
         out_path = _device_dir(device) / f"{prefix}_{opt_tag}.png"
-        if is_two_level:
-            title = (
-                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
-                f"splits={partitions}, ov={overlap} Å, "
-                f"m={n_modes}, {restriction}/{two_level_mode}, chunk={chunk_size}, "
-                f"{format_bool_flag('reanalyze', reanalyze)}"
-            )
-        else:
-            title = (
-                f"{device} ({backend}, {n_ranks}r, {obc_tag}): "
-                f"splits={partitions}, ov={overlap} Å, chunk={chunk_size}, "
-                f"{format_bool_flag('reanalyze', reanalyze)}"
-            )
+        method_label = "Two-Level Schwarz" if is_two_level else "Schwarz"
+        settings = _format_schwarz_settings(
+            backend=backend,
+            n_ranks=n_ranks,
+            low_rank_obc=low_rank_obc,
+            woodbury_obc=woodbury_obc,
+            woodbury_cap=woodbury_cap,
+            woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
+            domain_size=domain_size,
+            partitions=partitions,
+            overlap=overlap,
+            cap_strength=cap_values,
+            chunk_size=chunk_size,
+            rtol=rtol,
+            restart=restart,
+            maxiter=maxiter,
+            reanalyze=reanalyze,
+            split_contacts=split_contacts,
+            split_reflected=split_reflected,
+            is_two_level=is_two_level,
+            n_modes=n_modes,
+            restriction=restriction,
+            two_level_mode=two_level_mode,
+        )
         plot_timing_comparison(
             rows_by_cap,
-            title=title,
+            title=f"{device} — {method_label} Timing",
+            settings=settings,
             output_path=out_path,
         )
         written.append(out_path)
@@ -1712,12 +1924,18 @@ def generate_plots(
             f"direct_phases_{solver}_{backend}_r{n_ranks}"
             f"_{obc_tag}_view-{matrix_view}.png"
         )
+        d_settings = _format_direct_settings(
+            solver=solver,
+            backend=backend,
+            n_ranks=n_ranks,
+            low_rank_obc=low_rank_obc,
+            matrix_view=matrix_view,
+            reanalyze=reanalyze,
+        )
         plot_direct_phases(
             group_rows,
-            title=(
-                f"{device} — {solver} ({backend}, {n_ranks}r, "
-                f"{obc_tag}, view={matrix_view})"
-            ),
+            title=f"{device} — Direct Solver Phases",
+            settings=d_settings,
             output_path=out_path,
         )
         written.append(out_path)
@@ -1730,10 +1948,8 @@ def generate_plots(
             plot_memory_vs_energy(
                 group_rows,
                 is_direct=True,
-                title=(
-                    f"{device} — {solver} ({backend}, {n_ranks}r, "
-                    f"{obc_tag}, view={matrix_view}) — GPU Memory"
-                ),
+                title=f"{device} — Direct Solver GPU Memory",
+                settings=d_settings,
                 output_path=mem_out,
             )
             written.append(mem_out)

@@ -60,6 +60,21 @@ def _apply_op(
         return x
     if callable(op) and not hasattr(op, "matvec") and not hasattr(op, "__matmul__"):
         return op(x)
+    if (
+        sparse.issparse(op)
+        and xp.issubdtype(xp.dtype(op.dtype), xp.floating)
+        and xp.iscomplexobj(x)
+    ):
+        is_1d = x.ndim == 1
+        x_2d = x[:, None] if is_1d else x
+        out_dtype = xp.result_type(op.dtype, x_2d.dtype)
+        real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
+        x_real = xp.ascontiguousarray(x_2d.astype(out_dtype, copy=False)).view(
+            real_dtype
+        )
+        y_real = op @ x_real
+        y = xp.ascontiguousarray(y_real, dtype=real_dtype).view(out_dtype)
+        return y[:, 0] if is_1d else y
     return op @ x
 
 
@@ -353,8 +368,8 @@ class BlockGMRES:
                 v_basis = xp.empty((n_local, v_cap * p), dtype=dtype, order="F")
                 v_basis[:, :p] = q0
 
-                h_mat = xp.zeros(((m_restart + 1) * p, m_restart * p), dtype=dtype)
-                rhs_h = xp.zeros(((m_restart + 1) * p, p), dtype=dtype)
+                h_mat = xp.zeros((v_cap * p, (v_cap - 1) * p), dtype=dtype)
+                rhs_h = xp.zeros((v_cap * p, p), dtype=dtype)
                 rhs_h[:p, :] = r_qr
 
                 y = xp.zeros((p, p), dtype=dtype)
@@ -365,6 +380,28 @@ class BlockGMRES:
                     with profiler.profile_range(
                         label=f"BlockGMRES: Iteration {j}", level="debug"
                     ):
+                        if j + 1 >= v_cap:
+                            new_cap = min(m_restart + 1, v_cap * 2)
+                            new_v = xp.empty(
+                                (n_local, new_cap * p), dtype=dtype, order="F"
+                            )
+                            new_v[:, : (j + 1) * p] = v_basis[:, : (j + 1) * p]
+                            v_basis = new_v
+
+                            new_h = xp.zeros(
+                                (new_cap * p, (new_cap - 1) * p), dtype=dtype
+                            )
+                            new_h[: (j + 1) * p, : j * p] = h_mat[
+                                : (j + 1) * p, : j * p
+                            ]
+                            h_mat = new_h
+
+                            new_rhs_h = xp.zeros((new_cap * p, p), dtype=dtype)
+                            new_rhs_h[:p, :] = rhs_h[:p, :]
+                            rhs_h = new_rhs_h
+
+                            v_cap = new_cap
+
                         steps_done = j + 1
                         v_j = v_basis[:, j * p : (j + 1) * p]
 
@@ -395,14 +432,6 @@ class BlockGMRES:
                             h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = (
                                 h_next
                             )
-                            if j + 1 >= v_cap:
-                                new_cap = min(m_restart + 1, v_cap * 2)
-                                new_v = xp.empty(
-                                    (n_local, new_cap * p), dtype=dtype, order="F"
-                                )
-                                new_v[:, : (j + 1) * p] = v_basis[:, : (j + 1) * p]
-                                v_basis = new_v
-                                v_cap = new_cap
                             v_basis[:, (j + 1) * p : (j + 2) * p] = q_next
 
                         with profiler.profile_range(

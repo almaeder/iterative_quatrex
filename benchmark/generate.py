@@ -351,6 +351,90 @@ class BenchmarkSystem:
         )
         return obc_update, rhs
 
+    def get_rhs_column_groups(
+        self,
+        *,
+        split_contacts: bool = False,
+        split_reflected: bool = False,
+        is_real_packed: bool = False,
+    ) -> list[np.ndarray] | None:
+        """Returns 1D column index groups for separate GMRES solves.
+
+        Must be called inside an active ``assemble_energy()`` context.
+        Returns ``None`` when ``split_contacts`` is ``False`` (default),
+        preserving the single combined GMRES solve.
+
+        Parameters
+        ----------
+        split_contacts : bool, optional
+            If ``True``, separate RHS columns by contact so each contact is
+            solved in its own Block GMRES call.
+        split_reflected : bool, optional
+            If ``True``, further split each contact's injected and reflected
+            modes into separate Block GMRES calls. Only valid when
+            ``split_contacts=True`` and ``self.low_rank_obc=True``.
+        is_real_packed : bool, optional
+            Set ``True`` when a real bare matrix keeps the RHS packed as
+            ``float64`` with ``2 * n_modes`` columns.
+
+        Returns
+        -------
+        list[np.ndarray] or None
+            List of non-empty 1D integer column index arrays, or ``None`` if
+            no splitting is requested.
+
+        """
+        if split_reflected and not split_contacts:
+            raise ValueError("split_reflected=True requires split_contacts=True.")
+        if split_reflected and not self.low_rank_obc:
+            raise ValueError(
+                "split_reflected=True is only applicable when low_rank_obc=True."
+            )
+        if not split_contacts:
+            return None
+        if self._current_obc_results is None:
+            raise RuntimeError(
+                "get_rhs_column_groups must be called inside assemble_energy()."
+            )
+
+        num_injected, num_reflected = self.qtbm._get_obc_result_info(
+            self._current_obc_results, energy_ind=0
+        )
+        total_num_injected = int(num_injected.sum())
+        offsets_injected = np.hstack((0, np.cumsum(num_injected)))
+        offsets_reflected = total_num_injected + np.hstack(
+            (0, np.cumsum(num_reflected))
+        )
+        scale = 2 if is_real_packed else 1
+
+        groups: list[np.ndarray] = []
+        for i in range(len(self.device.contacts)):
+            inj = np.arange(
+                int(offsets_injected[i]) * scale,
+                int(offsets_injected[i + 1]) * scale,
+                dtype=np.int64,
+            )
+            if self.low_rank_obc:
+                ref = np.arange(
+                    int(offsets_reflected[i]) * scale,
+                    int(offsets_reflected[i + 1]) * scale,
+                    dtype=np.int64,
+                )
+            else:
+                ref = np.empty(0, dtype=np.int64)
+
+            if split_reflected:
+                if inj.size > 0:
+                    groups.append(inj)
+                if ref.size > 0:
+                    groups.append(ref)
+            else:
+                combined = np.concatenate((inj, ref))
+                if combined.size > 0:
+                    groups.append(combined)
+
+        return groups
+
     def recover_full_rank_wavefunction(self, phi: NDArray) -> NDArray:
         """Recovers the full-rank wavefunction from a low-rank OBC bare-system solution.
 

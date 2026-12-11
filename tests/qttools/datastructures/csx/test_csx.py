@@ -348,6 +348,38 @@ class TestOperations:
 
         assert xp.allclose(out, ref)
 
+    @pytest.mark.parametrize("rhs_size", [(10,), tuple()])
+    @pytest.mark.parametrize("order", ["C", "F"])
+    def test_matmul_real_matrix_complex_rhs(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+        rhs_size: tuple,
+        order: str,
+    ):
+        """Tests real CSX multiplied by complex 1D/2D arrays without complex cast."""
+        coo = _create_coo(size=size).real.tocoo()
+        coo.sum_duplicates()
+        a = CSX.from_sparray(
+            sparray=coo,
+            local_stack_shape=local_stack_shape,
+        )
+
+        rng = xp.random.default_rng(seed=42)
+        rhs = rng.uniform(size=(size,) + rhs_size) + 1j * rng.uniform(
+            size=(size,) + rhs_size
+        )
+        rhs = xp.array(rhs, dtype=xp.complex128, order=order)
+
+        out = a @ rhs
+        dense = coo.toarray()
+        ref = dense @ rhs
+        ref = xp.broadcast_to(ref, local_stack_shape + ref.shape)
+
+        assert out.dtype == xp.complex128
+        assert out.shape == ref.shape
+        assert xp.allclose(out, ref)
+
     def test_transpose(
         self,
         size: int,

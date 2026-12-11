@@ -67,6 +67,8 @@ def run_benchmark(
     woodbury_obc: bool = False,
     woodbury_cap: bool = False,
     woodbury_rhs_chunk_size: int | None = None,
+    split_contacts: bool = False,
+    split_reflected: bool = False,
     solver_factory: Callable[[], WFSolver] | None = None,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
@@ -153,9 +155,13 @@ def run_benchmark(
             print(f"Skipping missing device config: {config_path}", flush=True)
         return None
 
+    if split_reflected and not split_contacts:
+        raise ValueError("--split-reflected requires --split-contacts.")
+
     print(
         f"low_rank_obc={low_rank_obc}, woodbury_obc={woodbury_obc}, "
-        f"woodbury_cap={woodbury_cap}",
+        f"woodbury_cap={woodbury_cap}, split_contacts={split_contacts}, "
+        f"split_reflected={split_reflected}",
         flush=True,
     )
 
@@ -167,6 +173,8 @@ def run_benchmark(
         low_rank_obc=low_rank_obc,
         woodbury_obc=woodbury_obc,
     )
+    if split_reflected and not system.low_rank_obc:
+        raise ValueError("--split-reflected is only applicable when low_rank_obc=True.")
     subcomm = system.comm
     backend = xp.__name__
 
@@ -205,6 +213,8 @@ def run_benchmark(
         restart=restart,
         maxiter=maxiter,
         reanalyze=reanalyze,
+        split_contacts=split_contacts,
+        split_reflected=split_reflected,
     )
     if csv_path is None:
         csv_path = device_out_dir / f"schwarz_{system.name}_{run_tag}.csv"
@@ -339,6 +349,15 @@ def run_benchmark(
                             rhs,
                             system_matrix_is_real=system.system_matrix_is_real,
                             precond_is_complex=precond_is_complex,
+                        )
+                        is_real_packed = (
+                            system.system_matrix_is_real
+                            and not xp.iscomplexobj(rhs_work)
+                        )
+                        rhs_groups = system.get_rhs_column_groups(
+                            split_contacts=split_contacts,
+                            split_reflected=split_reflected,
+                            is_real_packed=is_real_packed,
                         )
                         a_bytes_max, _ = reduce_max_sum_int(
                             estimate_sparse_bytes(a_mat), subcomm
@@ -561,6 +580,7 @@ def run_benchmark(
                                     recover_system=(
                                         system if system.low_rank_obc else None
                                     ),
+                                    rhs_groups=rhs_groups,
                                     profiler=profiler,
                                     log_memory=log_memory and sample_idx == 0,
                                     track_memory=track_memory,
@@ -648,6 +668,8 @@ def run_benchmark(
                                     restart=restart,
                                     maxiter=maxiter,
                                     reanalyze=reanalyze,
+                                    split_contacts=split_contacts,
+                                    split_reflected=split_reflected,
                                     solver_dtype=str(precond_mem["solver_dtype"]),
                                     solver_property=str(precond_mem["solver_property"]),
                                     solver_view=str(precond_mem["solver_view"]),
@@ -912,6 +934,23 @@ def _parse_args() -> argparse.Namespace:
         default=[None],  # , 20],
         help="GMRES RHS chunk sizes (use 'none' for full block).",
     )
+    parser.add_argument(
+        "--split-contacts",
+        action="store_true",
+        help=(
+            "Solve each contact's RHS modes in a separate Block GMRES call "
+            "(chunk_size then splits further within each contact)."
+        ),
+    )
+    parser.add_argument(
+        "--split-reflected",
+        action="store_true",
+        help=(
+            "For low-rank OBC, further separate each contact's injected and "
+            "reflected modes into separate Block GMRES calls (requires "
+            "--split-contacts and --low-rank-obc)."
+        ),
+    )
     parser.add_argument("--rtol", type=float, default=1e-6)
     parser.add_argument("--restart", type=int, default=100)
     parser.add_argument("--maxiter", type=int, default=100)
@@ -991,6 +1030,8 @@ if __name__ == "__main__":
             woodbury_obc=args.woodbury_obc,
             woodbury_cap=args.woodbury_cap,
             woodbury_rhs_chunk_size=args.woodbury_rhs_chunk_size,
+            split_contacts=args.split_contacts,
+            split_reflected=args.split_reflected,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
             rtol=args.rtol,
