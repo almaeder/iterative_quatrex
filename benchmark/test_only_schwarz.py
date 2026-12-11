@@ -475,6 +475,7 @@ def run_benchmark(
                                 an_dev_ranks = [0] * subcomm.size
                                 did_analyze = False
 
+                            free_mempool()
                             with track_phase_memory(
                                 subcomm, enable_hook=track_memory
                             ) as mem_fac:

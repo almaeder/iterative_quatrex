@@ -190,7 +190,7 @@ def _distributed_tsqr(
 @profiler.profile(label="BlockGMRES: reconstruct", level="debug")
 def _reconstruct_solution(
     x0: NDArray,
-    v_basis: NDArray,
+    v_flat: NDArray,
     y: NDArray,
     preconditioner: Any,
     precond_side: str,
@@ -201,8 +201,8 @@ def _reconstruct_solution(
     ----------
     x0 : NDArray
         Current outer-cycle iterate of shape ``(n, p)``.
-    v_basis : NDArray
-        Orthonormal Krylov basis blocks of shape ``(k, n, p)``.
+    v_flat : NDArray
+        Orthonormal Krylov basis columns of shape ``(n, k * p)``.
     y : NDArray
         Least-squares coefficients of shape ``(k * p, p)``.
     preconditioner : Any
@@ -216,8 +216,6 @@ def _reconstruct_solution(
         Updated solution block of shape ``(n, p)``.
 
     """
-    k, n, p = v_basis.shape
-    v_flat = v_basis.transpose(1, 0, 2).reshape(n, k * p)
     update = v_flat @ y
     if precond_side == "right" and preconditioner is not None:
         update = _apply_op(preconditioner, update)
@@ -351,8 +349,9 @@ class BlockGMRES:
 
                 q0, r_qr = _distributed_tsqr(r, active_comm, row_counts)
 
-                v_basis = xp.zeros((m_restart + 1, n_local, p), dtype=dtype)
-                v_basis[0] = q0
+                v_cap = min(m_restart + 1, 16)
+                v_basis = xp.empty((n_local, v_cap * p), dtype=dtype, order="F")
+                v_basis[:, :p] = q0
 
                 h_mat = xp.zeros(((m_restart + 1) * p, m_restart * p), dtype=dtype)
                 rhs_h = xp.zeros(((m_restart + 1) * p, p), dtype=dtype)
@@ -367,7 +366,7 @@ class BlockGMRES:
                         label=f"BlockGMRES: Iteration {j}", level="debug"
                     ):
                         steps_done = j + 1
-                        v_j = v_basis[j]
+                        v_j = v_basis[:, j * p : (j + 1) * p]
 
                         with profiler.profile_range(
                             label="BlockGMRES: apply_op", level="debug"
@@ -384,11 +383,7 @@ class BlockGMRES:
                         with profiler.profile_range(
                             label="BlockGMRES: orthogonalize", level="debug"
                         ):
-                            v_prev = (
-                                v_basis[: j + 1]
-                                .transpose(1, 0, 2)
-                                .reshape(n_local, (j + 1) * p)
-                            )
+                            v_prev = v_basis[:, : (j + 1) * p]
                             for _ in range(2):
                                 h_col = _distributed_inner(v_prev, w, active_comm)
                                 h_mat[: (j + 1) * p, j * p : (j + 1) * p] += h_col
@@ -400,7 +395,15 @@ class BlockGMRES:
                             h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = (
                                 h_next
                             )
-                            v_basis[j + 1] = q_next
+                            if j + 1 >= v_cap:
+                                new_cap = min(m_restart + 1, v_cap * 2)
+                                new_v = xp.empty(
+                                    (n_local, new_cap * p), dtype=dtype, order="F"
+                                )
+                                new_v[:, : (j + 1) * p] = v_basis[:, : (j + 1) * p]
+                                v_basis = new_v
+                                v_cap = new_cap
+                            v_basis[:, (j + 1) * p : (j + 2) * p] = q_next
 
                         with profiler.profile_range(
                             label="BlockGMRES: lstsq", level="debug"
@@ -428,7 +431,7 @@ class BlockGMRES:
                             else:
                                 x_tmp = _reconstruct_solution(
                                     x_chunk,
-                                    v_basis[:steps_done],
+                                    v_basis[:, : steps_done * p],
                                     y,
                                     m_op,
                                     self.precond_side,
@@ -440,7 +443,11 @@ class BlockGMRES:
                             break
 
                 x_chunk = _reconstruct_solution(
-                    x_chunk, v_basis[:steps_done], y, m_op, self.precond_side
+                    x_chunk,
+                    v_basis[:, : steps_done * p],
+                    y,
+                    m_op,
+                    self.precond_side,
                 )
 
                 if converged_inner:

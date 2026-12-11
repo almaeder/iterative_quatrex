@@ -238,6 +238,8 @@ def _slice_csr_rows_cols(
     a_csr: sparse.csr_matrix,
     row_idx: NDArray,
     col_idx: NDArray | None,
+    *,
+    skip_row_slice: bool = False,
 ) -> sparse.csr_matrix:
     """Extracts ``a_csr[row_idx, :]`` and optionally filters/remaps columns."""
     n_rows = int(row_idx.size)
@@ -245,11 +247,14 @@ def _slice_csr_rows_cols(
     if n_rows == 0 or n_cols == 0 or a_csr.nnz == 0:
         return sparse.csr_matrix((n_rows, n_cols), dtype=a_csr.dtype)
 
-    sub = a_csr[row_idx, :]
+    sub = a_csr if skip_row_slice else a_csr[row_idx, :]
     if col_idx is not None:
         if sub.nnz == 0:
             return sparse.csr_matrix((n_rows, n_cols), dtype=a_csr.dtype)
         sub = sub[:, col_idx]
+        return sub.tocsr()
+    if skip_row_slice:
+        return sub.copy()
     return sub.tocsr()
 
 
@@ -355,6 +360,7 @@ class DomainRedistributor:
         self._halo_send_rows: dict[int, NDArray] = {}
         self._halo_recv_slices: dict[int, slice] = {}
         self._halo_self_src: NDArray = xp.empty(0, dtype=xp.int64)
+        self._halo_self_is_all_rows: bool = False
         self._halo_self_slice: slice = slice(0, 0)
         self._peer_unions: dict[int, NDArray] = {}
 
@@ -369,6 +375,12 @@ class DomainRedistributor:
                 local_rows = u_p[lo:hi] - my_row_start
                 if p == my_rank:
                     self._halo_self_src = xp.asarray(local_rows, dtype=xp.int64)
+                    self._halo_self_is_all_rows = bool(
+                        local_rows.size == self.n_local_rows
+                        and np.array_equal(
+                            local_rows, np.arange(self.n_local_rows, dtype=np.int64)
+                        )
+                    )
                 else:
                     self._halo_send_rows[p] = xp.asarray(local_rows, dtype=xp.int64)
                     self._peer_unions[p] = xp.asarray(u_p, dtype=xp.int64)
@@ -603,7 +615,12 @@ class DomainRedistributor:
 
         # Extract self block and outgoing peer blocks.
         self_col_idx = self.local_global_indices if filter_cols else None
-        self_block = _slice_csr_rows_cols(a_csr, self._halo_self_src, self_col_idx)
+        self_block = _slice_csr_rows_cols(
+            a_csr,
+            self._halo_self_src,
+            self_col_idx,
+            skip_row_slice=self._halo_self_is_all_rows,
+        )
 
         send_blocks: dict[int, sparse.csr_matrix] = {}
         send_nnz = np.zeros(comm_size, dtype=np.int64)
@@ -617,6 +634,8 @@ class DomainRedistributor:
         recv_nnz = np.zeros(comm_size, dtype=np.int64)
         comm.all_to_all(send_nnz, recv_nnz, backend="device_mpi")
 
+        idx_dtype = xp.int32 if out_cols < 2**31 else xp.int64
+
         # 1. Exchange per-row nnz lengths.
         send_row_lens: dict[int, NDArray] = {
             p: xp.diff(sub.indptr).astype(xp.int64, copy=False)
@@ -627,19 +646,21 @@ class DomainRedistributor:
             for p, sl in self._halo_recv_slices.items()
         }
         _exchange_buffers(comm, send_row_lens, recv_row_lens)
+        del send_row_lens
 
         # 2. Exchange column indices.
         send_indices: dict[int, NDArray] = {
-            p: sub.indices.astype(xp.int64, copy=False)
+            p: sub.indices.astype(idx_dtype, copy=False)
             for p, sub in send_blocks.items()
             if sub.nnz > 0
         }
         recv_indices: dict[int, NDArray] = {
-            p: xp.empty(int(recv_nnz[p]), dtype=xp.int64)
+            p: xp.empty(int(recv_nnz[p]), dtype=idx_dtype)
             for p in self._halo_recv_slices
             if recv_nnz[p] > 0
         }
         _exchange_buffers(comm, send_indices, recv_indices)
+        del send_indices
 
         # 3. Exchange matrix values.
         send_data: dict[int, NDArray] = {
@@ -653,48 +674,80 @@ class DomainRedistributor:
             if recv_nnz[p] > 0
         }
         _exchange_buffers(comm, send_data, recv_data)
+        del send_data, send_blocks
 
         if local_n == 0:
             return sparse.csr_matrix((0, out_cols), dtype=out_dtype)
 
-        # Concatenate blocks in rank order 0..P-1 (matches sorted U_r directly).
+        # Assemble indptr in rank order 0..P-1 (matches sorted U_r directly).
         row_len_parts: list[NDArray] = []
-        index_parts: list[NDArray] = []
-        data_parts: list[NDArray] = []
-
         for p in range(comm_size):
             if p == my_rank:
                 if self._halo_self_src.size > 0:
                     row_len_parts.append(
                         xp.diff(self_block.indptr).astype(xp.int64, copy=False)
                     )
-                    if self_block.nnz > 0:
-                        index_parts.append(
-                            self_block.indices.astype(xp.int64, copy=False)
-                        )
-                        data_parts.append(self_block.data.astype(out_dtype, copy=False))
             elif p in self._halo_recv_slices:
-                row_len_parts.append(recv_row_lens[p])
-                if p in recv_indices:
-                    index_parts.append(recv_indices[p])
-                    data_parts.append(recv_data[p])
+                row_len_parts.append(recv_row_lens.pop(p))
+        del recv_row_lens
 
         all_row_lens = (
             xp.concatenate(row_len_parts)
             if row_len_parts
             else xp.empty(0, dtype=xp.int64)
         )
-        indptr = xp.empty(local_n + 1, dtype=xp.int64)
-        indptr[0] = 0
-        if local_n > 0:
-            indptr[1:] = xp.cumsum(all_row_lens)
+        del row_len_parts
 
-        if index_parts:
-            all_indices = xp.concatenate(index_parts)
-            all_data = xp.concatenate(data_parts)
-        else:
-            all_indices = xp.empty(0, dtype=xp.int64)
-            all_data = xp.empty(0, dtype=out_dtype)
+        indptr_i64 = xp.empty(local_n + 1, dtype=xp.int64)
+        indptr_i64[0] = 0
+        if local_n > 0:
+            indptr_i64[1:] = xp.cumsum(all_row_lens)
+        del all_row_lens
+
+        total_nnz = int(indptr_i64[-1])
+        indptr = indptr_i64.astype(xp.int32) if total_nnz < 2**31 else indptr_i64
+        del indptr_i64
+
+        # Pre-allocate indices and copy each rank's slice in place, freeing
+        # source index buffers before allocating all_data.
+        all_indices = xp.empty(total_nnz, dtype=idx_dtype)
+        offset = 0
+        for p in range(comm_size):
+            if p == my_rank:
+                n = int(self_block.nnz) if self._halo_self_src.size > 0 else 0
+                if n > 0:
+                    all_indices[offset : offset + n] = self_block.indices.astype(
+                        idx_dtype, copy=False
+                    )
+                    offset += n
+            elif p in recv_indices:
+                part = recv_indices.pop(p)
+                n = int(part.size)
+                all_indices[offset : offset + n] = part
+                del part
+                offset += n
+        del recv_indices
+
+        # Pre-allocate data and copy each rank's slice in place, freeing
+        # self_block and recv_data immediately.
+        all_data = xp.empty(total_nnz, dtype=out_dtype)
+        offset = 0
+        for p in range(comm_size):
+            if p == my_rank:
+                n = int(self_block.nnz) if self._halo_self_src.size > 0 else 0
+                if n > 0:
+                    all_data[offset : offset + n] = self_block.data.astype(
+                        out_dtype, copy=False
+                    )
+                    offset += n
+                self_block = None
+            elif p in recv_data:
+                part = recv_data.pop(p)
+                n = int(part.size)
+                all_data[offset : offset + n] = part
+                del part
+                offset += n
+        del recv_data, self_block
 
         return sparse.csr_matrix(
             (all_data, all_indices, indptr),

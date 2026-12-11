@@ -236,57 +236,72 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             return parts[0]
         return LowRankUpdate.combine(*parts)
 
+    def _redistribute_base(self, a: sparse.spmatrix | DCSX) -> sparse.csr_matrix:
+        """Redistributes ``a`` to the rank-local union CSR matrix."""
+        if self.redistributor is not None:
+            return self.redistributor.redistribute_matrix(
+                a, filter_cols=True, dtype=None
+            )
+        return _to_local_csr(a, self.shape, dtype=None)
+
+    def _extract_single_submatrix(
+        self, a_csr: sparse.csr_matrix, k: int
+    ) -> sparse.spmatrix | None:
+        """Extracts subdomain ``k`` from ``a_csr``, applying view and direct CAP."""
+        idx = self.local_overlapping.indices[k]
+        if idx.size == 0:
+            return None
+
+        solver = self._solvers[k]
+        fmt = solver.preferred_format
+        solver_dtype = solver.matrix_dtype
+        a_rows = a_csr[idx, :]
+        a_k = a_rows[:, idx]
+        del a_rows
+
+        # Filter triangle before casting to complex and adding diagonal CAP
+        # (since triu(A + D) == triu(A) + D for diagonal D), halving peak memory.
+        view = solver.matrix_view
+        if view == "upper":
+            a_k = sparse.triu(a_k, format=fmt)
+        elif view == "lower":
+            a_k = sparse.tril(a_k, format=fmt)
+        else:
+            a_k = a_k.asformat(fmt)
+
+        a_k = a_k.astype(solver_dtype, copy=False)
+
+        if self.cap_strength != 0.0 and not self.woodbury_cap:
+            if not xp.issubdtype(solver_dtype, xp.complexfloating):
+                raise ValueError(
+                    "Direct (non-Woodbury) CAP requires a complex solver "
+                    f"matrix_dtype, got {solver_dtype}. Pass woodbury_cap=True "
+                    "or use a complex solver."
+                )
+            cap = sparse.diags(
+                1j * self.cap_strength * self._cap_ramps[k],
+                format=fmt,
+                dtype=solver_dtype,
+            )
+            a_k = (a_k + cap).asformat(fmt)
+            del cap
+
+        a_k.sort_indices()
+        if fmt == "csr":
+            a_k.indptr = a_k.indptr.astype(xp.int32, copy=False)
+            a_k.indices = a_k.indices.astype(xp.int32, copy=False)
+
+        return a_k
+
     def _extract_submatrices(
         self, a: sparse.spmatrix | DCSX
     ) -> list[sparse.spmatrix | None]:
         """Redistributes ``a``, extracts subdomain matrices, and optionally adds CAP."""
-        if self.redistributor is not None:
-            a_csr = self.redistributor.redistribute_matrix(
-                a, filter_cols=True, dtype=None
-            )
-        else:
-            a_csr = _to_local_csr(a, self.shape, dtype=None)
-
-        submatrices: list[sparse.spmatrix | None] = []
-        for k, idx in enumerate(self.local_overlapping.indices):
-            if idx.size == 0:
-                submatrices.append(None)
-                continue
-
-            solver = self._solvers[k]
-            fmt = solver.preferred_format
-            solver_dtype = solver.matrix_dtype
-            a_rows = a_csr[idx, :]
-            a_k = a_rows[:, idx].astype(solver_dtype, copy=False).asformat(fmt)
-            del a_rows
-            if self.cap_strength != 0.0 and not self.woodbury_cap:
-                if not xp.issubdtype(solver_dtype, xp.complexfloating):
-                    raise ValueError(
-                        "Direct (non-Woodbury) CAP requires a complex solver "
-                        f"matrix_dtype, got {solver_dtype}. Pass woodbury_cap=True "
-                        "or use a complex solver."
-                    )
-                cap = sparse.diags(
-                    1j * self.cap_strength * self._cap_ramps[k],
-                    format=fmt,
-                    dtype=solver_dtype,
-                )
-                a_k = (a_k + cap).asformat(fmt)
-                del cap
-
-            view = solver.matrix_view
-            if view == "upper":
-                a_k = sparse.triu(a_k, format=fmt)
-            elif view == "lower":
-                a_k = sparse.tril(a_k, format=fmt)
-
-            a_k.sort_indices()
-            if fmt == "csr":
-                a_k.indptr = a_k.indptr.astype(xp.int32, copy=False)
-                a_k.indices = a_k.indices.astype(xp.int32, copy=False)
-
-            submatrices.append(a_k)
-
+        a_csr = self._redistribute_base(a)
+        submatrices: list[sparse.spmatrix | None] = [
+            self._extract_single_submatrix(a_csr, k)
+            for k in range(len(self.local_overlapping.indices))
+        ]
         del a_csr
         return submatrices
 
@@ -348,23 +363,29 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self.clear_woodbury_state()
 
         a_base, global_update = self._unwrap_matrix(a)
-        new_submatrices = self._extract_submatrices(a_base)
+        a_csr = self._redistribute_base(a_base)
 
-        for k, a_k in enumerate(new_submatrices):
+        # Stream one subdomain at a time so we never hold all new submatrices
+        # simultaneously alongside self._submatrices and a_csr.
+        for k in range(len(self.local_overlapping.indices)):
+            a_k = self._extract_single_submatrix(a_csr, k)
             if a_k is None:
                 continue
             cached = self._submatrices[k]
             if cached is None or not _same_sparsity_pattern(cached, a_k):
+                del a_k, a_csr
                 raise ValueError(
                     f"Subdomain {k} sparsity pattern changed since analyze(). "
                     "Call analyze(a) again before factorizing."
                 )
-
-        for k, a_k in enumerate(new_submatrices):
-            if a_k is None:
-                continue
-            cached = self._submatrices[k]
             cached.data = a_k.data
+            del a_k
+
+        del a_csr
+
+        for k, cached in enumerate(self._submatrices):
+            if cached is None:
+                continue
             update_k = self._subdomain_update(k, global_update)
             output_rows = (
                 slice(0, self.local_overlapping.n_core(k))
@@ -398,13 +419,34 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
         self.clear_woodbury_state()
 
         a_base, global_update = self._unwrap_matrix(a)
-        new_submatrices = self._extract_submatrices(a_base)
+        n_local = len(self.local_overlapping.indices)
         if self._submatrices is None:
-            self._submatrices = [None] * len(new_submatrices)
+            self._submatrices = [None] * n_local
 
-        for k, a_k in enumerate(new_submatrices):
+        a_csr = self._redistribute_base(a_base)
+        needs_analyze: list[bool] = [False] * n_local
+        for k in range(n_local):
+            a_k = self._extract_single_submatrix(a_csr, k)
             if a_k is None:
                 self._submatrices[k] = None
+                continue
+
+            cached = self._submatrices[k]
+            if (
+                self._is_analyzed
+                and cached is not None
+                and _same_sparsity_pattern(cached, a_k)
+            ):
+                cached.data = a_k.data
+                del a_k
+            else:
+                self._submatrices[k] = a_k
+                needs_analyze[k] = True
+
+        del a_csr
+
+        for k, cached in enumerate(self._submatrices):
+            if cached is None:
                 continue
 
             update_k = self._subdomain_update(k, global_update)
@@ -413,22 +455,9 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
                 if self.mode == "ras"
                 else None
             )
-            cached = self._submatrices[k]
-            if (
-                self._is_analyzed
-                and cached is not None
-                and _same_sparsity_pattern(cached, a_k)
-            ):
-                cached.data = a_k.data
-                self._solvers[k].factorize(
-                    cached, update=update_k, output_rows=output_rows
-                )
-            else:
-                self._solvers[k].analyze(a_k)
-                self._solvers[k].factorize(
-                    a_k, update=update_k, output_rows=output_rows
-                )
-                self._submatrices[k] = a_k
+            if needs_analyze[k]:
+                self._solvers[k].analyze(cached)
+            self._solvers[k].factorize(cached, update=update_k, output_rows=output_rows)
 
         self._is_analyzed = True
         self._is_factorized = True
