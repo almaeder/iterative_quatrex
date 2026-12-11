@@ -22,7 +22,7 @@ def _format_schwarz_settings(
     woodbury_obc: bool = False,
     woodbury_cap: bool = False,
     woodbury_rhs_chunk_size: int | str | None = None,
-    domain_size: float | None = None,
+    domain_size: str | float | None = None,
     partitions: str | None = None,
     overlap: float | None = None,
     cap_strength: float | Sequence[float] | None = None,
@@ -65,7 +65,15 @@ def _format_schwarz_settings(
         ("Woodbury", ", ".join(wb_parts)),
     ]
     if partitions is not None:
-        dom_str = f" (dom={domain_size:g} Å)" if domain_size is not None else ""
+        if domain_size is not None and str(domain_size).strip() not in ("", "None"):
+            dom_val = (
+                f"{domain_size:g}"
+                if isinstance(domain_size, (int, float))
+                else str(domain_size).strip()
+            )
+            dom_str = f" (dom={dom_val} Å)"
+        else:
+            dom_str = ""
         items.append(("Splits", f"{partitions}{dom_str}"))
     if overlap is not None:
         items.append(("Overlap", f"{overlap:g} Å"))
@@ -256,7 +264,8 @@ def format_schwarz_options_tag(
     woodbury_obc: bool = False,
     woodbury_cap: bool = False,
     woodbury_rhs_chunk_size: int | str | None = None,
-    domain_size: float | Sequence[float],
+    domain_size: str | float | Sequence[str | float] | None = None,
+    partitions: str | Sequence[str] | None = None,
     overlap: float | Sequence[float],
     cap_strength: float | Sequence[float],
     chunk_size: int | str | None | Sequence[int | str | None],
@@ -282,10 +291,21 @@ def format_schwarz_options_tag(
         backend,
         f"r{n_ranks}",
         obc_tag,
-        f"dom{_fmt_seq_or_val(domain_size)}",
-        f"ov{_fmt_seq_or_val(overlap)}",
-        f"cap{_fmt_seq_or_val(cap_strength)}",
     ]
+    if partitions is not None:
+        part_seg = _fmt_seq_or_val(partitions)
+        if part_seg and part_seg != "None":
+            parts.append(f"p{part_seg}")
+    if domain_size is not None:
+        dom_seg = _fmt_seq_or_val(domain_size)
+        if dom_seg and dom_seg != "None":
+            parts.append(f"dom{dom_seg}")
+    parts.extend(
+        [
+            f"ov{_fmt_seq_or_val(overlap)}",
+            f"cap{_fmt_seq_or_val(cap_strength)}",
+        ]
+    )
     if is_two_level:
         parts.extend(
             [
@@ -307,7 +327,11 @@ def format_schwarz_options_tag(
         parts.append("splitc-on")
     if split_reflected:
         parts.append("splitr-on")
-    return "_".join(parts)
+    tag = "_".join(parts)
+    if len(tag) > 180:
+        digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:10]
+        tag = f"{tag[:165]}_h{digest}"
+    return tag
 
 
 def _derive_schwarz_breakdown_tag(device_rows: list[dict]) -> str:
@@ -325,6 +349,7 @@ def _derive_schwarz_breakdown_tag(device_rows: list[dict]) -> str:
             for r in device_rows
         ]
     )
+    part_vals = format_sweep_values([r["partitions"] for r in device_rows])
     doms = format_sweep_values([r["domain_size"] for r in device_rows])
     ovs = format_sweep_values([r["overlap"] for r in device_rows])
     caps = format_sweep_values([r["cap_strength"] for r in device_rows])
@@ -339,10 +364,17 @@ def _derive_schwarz_breakdown_tag(device_rows: list[dict]) -> str:
         backends,
         f"r{ranks}",
         obc_tags,
-        f"dom{doms}",
-        f"ov{ovs}",
-        f"cap{caps}",
     ]
+    if part_vals and part_vals != "None":
+        parts.append(f"p{part_vals}")
+    if doms and doms != "None":
+        parts.append(f"dom{doms}")
+    parts.extend(
+        [
+            f"ov{ovs}",
+            f"cap{caps}",
+        ]
+    )
     if any(r["is_two_level"] for r in device_rows):
         modes = format_sweep_values(
             [r["n_modes"] for r in device_rows if r["n_modes"] is not None]
@@ -485,9 +517,9 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
         "reanalyzed": reanalyzed,
         "has_split_pre": has_split_pre,
         "is_two_level": is_two_level,
-        "domain_size": float(raw["domain_size"]),
+        "domain_size": raw.get("domain_size", "").strip() or "None",
         "overlap": float(raw["overlap"]),
-        "partitions": raw["partitions"],
+        "partitions": raw["partitions"].strip(),
         "n_domains": int(raw["n_domains"]),
         "cap_strength": float(raw["cap_strength"]),
         "n_modes": int(raw["n_modes"]) if raw.get("n_modes", "").strip() else None,
@@ -1696,9 +1728,14 @@ def generate_plots(
                 if r["split_reflected"]
                 else (" splitc" if r["split_contacts"] else "")
             )
+            dom_part = (
+                f" dom{r['domain_size']}"
+                if r["domain_size"] not in ("", "None")
+                else ""
+            )
             cfg_label = (
                 f"{r['backend']} r{r['n_ranks']} {obc_tag}\n"
-                f"dom{r['domain_size']} ov{r['overlap']} cap{r['cap_strength']} "
+                f"p{r['partitions']}{dom_part} ov{r['overlap']} cap{r['cap_strength']} "
                 f"chunk{r['chunk_size']} {format_bool_flag('reanalyze', r['reanalyze'])}"
                 f"{split_suffix}{tl_suffix}"
             )
@@ -1737,6 +1774,7 @@ def generate_plots(
             woodbury_cap=woodbury_cap,
             woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
             domain_size=domain_size,
+            partitions=partitions,
             overlap=overlap,
             cap_strength=cap_strength,
             chunk_size=chunk_size,
@@ -1830,6 +1868,7 @@ def generate_plots(
             woodbury_cap=woodbury_cap,
             woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
             domain_size=domain_size,
+            partitions=partitions,
             overlap=overlap,
             cap_strength=cap_values,
             chunk_size=chunk_size,

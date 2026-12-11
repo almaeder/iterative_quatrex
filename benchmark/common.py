@@ -48,10 +48,176 @@ from memory_tracker import (  # noqa: E402
 
 DEFAULT_OUTPUT_ROOT = _BENCHMARK_DIR.parent / "dev" / "benchmarks"
 
+DomainSizeSpec = tuple[float | None, float | None, float | None]
+PartitionSpec = tuple[int, int, int]
+_NO_SPLIT_TOKENS = frozenset({"0", "0.0", "none", "inf"})
+
+
+def parse_domain_size(val: str) -> DomainSizeSpec:
+    """Parses a 3D target domain-size spec ``axbxc`` along lattice vectors ``(a, b, c)``.
+
+    Use ``0`` or ``none`` on an axis for no splitting (1 partition) along that axis.
+    1D and 2D shorthand inputs are rejected.
+    """
+    parts = [p.strip() for p in val.strip().lower().split("x")]
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ValueError(
+            f"Expected 3D domain size 'axbxc' along lattice vectors (a, b, c) "
+            f"(use 0 or none for no split on an axis, e.g. '50x0x0' or '50x30x0'), "
+            f"got {val!r}."
+        )
+    parsed: list[float | None] = []
+    for axis, token in enumerate(parts):
+        if token in _NO_SPLIT_TOKENS:
+            parsed.append(None)
+        else:
+            try:
+                num = float(token)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid domain size component {token!r} on axis {axis} in {val!r}."
+                ) from exc
+            if num == 0.0:
+                parsed.append(None)
+            elif num < 0.0 or np.isnan(num):
+                raise ValueError(
+                    f"Domain size on axis {axis} must be > 0 or 0/none, got {token!r} in {val!r}."
+                )
+            elif np.isinf(num):
+                parsed.append(None)
+            else:
+                parsed.append(num)
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def parse_partitions(val: str) -> PartitionSpec:
+    """Parses an explicit 3D partition grid ``pxxpyxpz`` along lattice vectors ``(a, b, c)``.
+
+    1D and 2D shorthand inputs are rejected.
+    """
+    parts = [p.strip() for p in val.strip().lower().split("x")]
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ValueError(
+            f"Expected 3D partitions 'pxxpyxpz' along lattice vectors (a, b, c) "
+            f"(e.g. '8x1x1' or '8x2x1'), got {val!r}."
+        )
+    parsed: list[int] = []
+    for axis, token in enumerate(parts):
+        try:
+            num = int(token)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid integer partition count {token!r} on axis {axis} in {val!r}."
+            ) from exc
+        if num < 1:
+            raise ValueError(
+                f"Partition count on axis {axis} must be >= 1, got {num} in {val!r}."
+            )
+        parsed.append(num)
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def format_domain_size(domain_size: DomainSizeSpec | None) -> str:
+    """Formats a 3D domain-size spec as ``axbxc`` (or ``'None'`` when unset)."""
+    if domain_size is None:
+        return "None"
+    return "x".join("0" if d is None else f"{float(d):g}" for d in domain_size)
+
+
+def format_partitions(partitions: PartitionSpec) -> str:
+    """Formats a 3D partition tuple as ``pxxpyxpz``."""
+    return f"{int(partitions[0])}x{int(partitions[1])}x{int(partitions[2])}"
+
 
 def default_solver_factory() -> Callable[[], WFSolver]:
     """Returns the default direct subdomain/coarse solver factory for the active backend."""
     return cuDSS if xp.__name__ == "cupy" else SuperLU
+
+
+def resolve_schwarz_dtypes_and_solver_factory(
+    system: BenchmarkSystem,
+    *,
+    cap_strength: float,
+    woodbury_cap: bool,
+    solver_factory: Callable[[], WFSolver] | None = None,
+) -> tuple[bool, Any, Callable[[], WFSolver]]:
+    """Resolves Schwarz preconditioner dtype and optimal subdomain direct solver factory."""
+    cap_val = float(cap_strength)
+    base_is_real = (
+        system.system_matrix_is_real
+        if system.low_rank_obc
+        else (system.bare_system_matrix_is_real if system.woodbury_obc else False)
+    )
+    precond_is_complex = (cap_val != 0.0) or (not base_is_real) or system.woodbury_obc
+    precond_dtype = xp.complex128 if precond_is_complex else xp.float64
+
+    bare_subdomain = (system.low_rank_obc or system.woodbury_obc) and (
+        cap_val == 0.0 or woodbury_cap
+    )
+    complex_symmetric_cap = (
+        (system.low_rank_obc or system.woodbury_obc)
+        and base_is_real
+        and cap_val != 0.0
+        and not woodbury_cap
+    )
+    solver_is_complex = (not base_is_real) or (cap_val != 0.0 and not woodbury_cap)
+    solver_dtype = xp.complex128 if solver_is_complex else xp.float64
+
+    if solver_factory is not None:
+        subdomain_solver_factory = solver_factory
+    elif xp.__name__ == "cupy":
+        if bare_subdomain:
+            m_prop = "symmetric_indefinite" if base_is_real else "hermitian_indefinite"
+            m_view = "upper"
+        elif complex_symmetric_cap:
+            # Real symmetric A_0 + imaginary diagonal CAP i*D is
+            # complex symmetric (A^T = A), enabling upper LDL^T.
+            m_prop = "symmetric_indefinite"
+            m_view = "upper"
+        else:
+            m_prop = "general"
+            m_view = "full"
+
+        def subdomain_solver_factory(
+            _dtype=solver_dtype, _prop=m_prop, _view=m_view
+        ) -> WFSolver:
+            return cuDSS(
+                matrix_dtype=_dtype,
+                matrix_property=_prop,
+                matrix_view=_view,
+            )
+
+    else:
+
+        def subdomain_solver_factory(_dtype=solver_dtype) -> WFSolver:
+            return SuperLU(matrix_dtype=_dtype)
+
+    return precond_is_complex, precond_dtype, subdomain_solver_factory
+
+
+def resolve_coarse_solver_factory(
+    precond_dtype: Any,
+    *,
+    solver_factory: Callable[[], WFSolver] | None = None,
+) -> Callable[[], WFSolver]:
+    """Returns a general direct solver factory matching ``precond_dtype`` for the coarse operator."""
+    if solver_factory is not None:
+        return solver_factory
+    if xp.__name__ == "cupy":
+
+        def _coarse_factory(_dtype=precond_dtype) -> WFSolver:
+            return cuDSS(
+                matrix_dtype=_dtype,
+                matrix_property="general",
+                matrix_view="full",
+            )
+
+        return _coarse_factory
+
+    def _coarse_factory(_dtype=precond_dtype) -> WFSolver:
+        return SuperLU(matrix_dtype=_dtype)
+
+    return _coarse_factory
 
 
 def sync_and_barrier(subcomm: _SubCommunicator | None = None) -> None:
@@ -151,14 +317,24 @@ def print_memory_usage(
 
 def infer_partitions(
     lattice_vectors: np.ndarray,
-    domain_size: float,
-    transport_direction: int = 0,
-) -> tuple[int, int, int]:
-    """Infers a 1D transport-axis partition count from target domain length."""
-    length = float(np.linalg.norm(lattice_vectors[transport_direction]))
-    n_splits = max(1, int(round(length / domain_size)))
-    partitions = [1, 1, 1]
-    partitions[transport_direction] = n_splits
+    domain_size: DomainSizeSpec,
+) -> PartitionSpec:
+    """Infers 3D partition counts along lattice vectors ``(a, b, c)`` from target lengths."""
+    if len(domain_size) != 3:
+        raise ValueError(
+            f"domain_size must be a 3-tuple along (a, b, c), got {domain_size!r}."
+        )
+    partitions: list[int] = []
+    for axis, target in enumerate(domain_size):
+        if target is None:
+            partitions.append(1)
+        else:
+            if target <= 0.0:
+                raise ValueError(
+                    f"domain_size[{axis}] must be > 0 or None, got {target}."
+                )
+            length = float(np.linalg.norm(lattice_vectors[axis]))
+            partitions.append(max(1, round(length / target)))
     return (partitions[0], partitions[1], partitions[2])
 
 
@@ -215,7 +391,7 @@ class BenchmarkRow:
     energy: float
     sample: int
     reanalyzed: bool
-    domain_size: float
+    domain_size: str
     overlap: float
     partitions: str
     n_domains: int
@@ -297,7 +473,7 @@ class TwoLevelBenchmarkRow:
     energy: float
     sample: int
     reanalyzed: bool
-    domain_size: float
+    domain_size: str
     overlap: float
     partitions: str
     n_domains: int
@@ -328,6 +504,45 @@ class TwoLevelBenchmarkRow:
     restart: int = 100
     maxiter: int = 100
     reanalyze: bool = False
+    split_contacts: bool = False
+    split_reflected: bool = False
+    # Factorization annotations (subdomain direct solver)
+    solver_dtype: str = ""
+    solver_property: str = ""
+    solver_view: str = ""
+    solver_is_complex: bool = False
+    n_local_domains_max: int = 0
+    sub_nnz_global: int = 0
+    lu_nnz_global: int = 0
+    fill_in_ratio: float = float("nan")
+    woodbury_rank_sum: int = 0
+    # GPU memory breakdown (GiB, max per rank unless *_sum_gib)
+    mem_baseline_outside_gib: float = float("nan")
+    mem_static_system_gib: float = float("nan")
+    mem_static_partition_gib: float = float("nan")
+    mem_assembled_a_gib: float = float("nan")
+    mem_assembled_rhs_gib: float = float("nan")
+    mem_analyze_peak_gib: float = float("nan")
+    mem_after_analyze_gib: float = float("nan")
+    mem_factor_peak_gib: float = float("nan")
+    mem_after_factor_gib: float = float("nan")
+    mem_submatrices_gib: float = float("nan")
+    mem_cudss_live_gib: float = float("nan")
+    mem_cudss_perm_est_gib: float = float("nan")
+    mem_woodbury_gib: float = float("nan")
+    mem_gmres_peak_gib: float = float("nan")
+    mem_woodbury_recover_peak_gib: float = float("nan")
+    mem_gmres_v_basis_alloc_gib: float = float("nan")
+    mem_gmres_v_basis_used_gib: float = float("nan")
+    mem_gmres_subspace_gib: float = float("nan")
+    mem_gmres_subspace_sum_gib: float = float("nan")
+    mem_peak_pool_max_gib: float = float("nan")
+    mem_peak_pool_sum_gib: float = float("nan")
+    mem_peak_device_max_gib: float = float("nan")
+    mem_peak_device_sum_gib: float = float("nan")
+    mem_peak_pool_per_rank_gib: str = ""
+    mem_peak_device_per_rank_gib: str = ""
+    mem_after_factor_per_rank_gib: str = ""
 
 
 TWO_LEVEL_CSV_FIELDNAMES = [f.name for f in fields(TwoLevelBenchmarkRow)]
@@ -443,22 +658,35 @@ def append_direct_result_csv(csv_path: Path, row: DirectBenchmarkRow) -> None:
 
 def build_verified_partition(
     system: BenchmarkSystem,
-    domain_size: float,
     overlap: float,
     *,
+    domain_size: DomainSizeSpec | None = None,
+    partitions: PartitionSpec | None = None,
     save_plot: bool = True,
     plot_path: Path | None = None,
-) -> tuple[tuple[int, int, int], OverlappingPartition, DomainRedistributor | None]:
+) -> tuple[PartitionSpec, OverlappingPartition, DomainRedistributor | None]:
     """Builds, verifies, and prepares a distributed overlapping orbital partition."""
-    partitions = infer_partitions(
-        system.lattice_vectors,
-        domain_size,
-        transport_direction=system.transport_direction,
-    )
+    if (domain_size is None) == (partitions is None):
+        raise ValueError("Specify exactly one of 'domain_size' or 'partitions'.")
+
+    if partitions is not None:
+        if len(partitions) != 3 or min(partitions) < 1:
+            raise ValueError(
+                f"partitions must be 3 positive integers along (a, b, c), got {partitions!r}."
+            )
+        resolved_partitions: PartitionSpec = (
+            int(partitions[0]),
+            int(partitions[1]),
+            int(partitions[2]),
+        )
+    else:
+        assert domain_size is not None
+        resolved_partitions = infer_partitions(system.lattice_vectors, domain_size)
+
     partition = partition_orbitals(
         system.orbital_coordinates,
         system.lattice_vectors,
-        partitions,
+        resolved_partitions,
         periodic=system.periodic,
     )
     overlapping = add_overlap(
@@ -491,17 +719,23 @@ def build_verified_partition(
 
     if save_plot and plot_path is not None and comm.rank == 0:
         plot_path.mkdir(parents=True, exist_ok=True)
+        part_str = format_partitions(resolved_partitions)
+        if domain_size is not None:
+            dom_str = format_domain_size(domain_size)
+            plot_name = (
+                f"overlapping_partition_p{part_str}_dom{dom_str}_ov{overlap:g}.png"
+            )
+        else:
+            plot_name = f"overlapping_partition_p{part_str}_ov{overlap:g}.png"
         fig_part = plot_overlapping_partition(
             system.orbital_coordinates,
             system.lattice_vectors,
             overlapping,
-            path=str(
-                plot_path / f"overlapping_partition_dom{domain_size}_ov{overlap}.png"
-            ),
+            path=str(plot_path / plot_name),
         )
         plt.close(fig_part)
 
-    return partitions, overlapping, redistributor
+    return resolved_partitions, overlapping, redistributor
 
 
 def timed_analyze(

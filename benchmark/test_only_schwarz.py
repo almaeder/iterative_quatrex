@@ -16,11 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     DEFAULT_OUTPUT_ROOT,
     BenchmarkRow,
+    DomainSizeSpec,
+    PartitionSpec,
     append_result_csv,
     build_verified_partition,
+    format_domain_size,
+    format_partitions,
+    infer_partitions,
     max_time_across_ranks,
+    parse_domain_size,
+    parse_partitions,
     prepare_rhs_for_precond,
     print_memory_usage,
+    resolve_schwarz_dtypes_and_solver_factory,
     solve_energy_point,
     sync_and_barrier,
     timed_analyze,
@@ -45,7 +53,6 @@ from qttools import xp
 from qttools.comm import comm
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool
-from qttools.wave_function_solver import SuperLU, cuDSS
 from qttools.wave_function_solver.solver import WFSolver
 
 
@@ -59,10 +66,11 @@ def run_benchmark(
     device_dir: Path,
     energies: Sequence[float],
     overlap_distances: Sequence[float],
-    domain_sizes: Sequence[float],
+    domain_sizes: Sequence[DomainSizeSpec] | None,
     cap_strengths: Sequence[float],
     chunk_sizes: Sequence[int | None],
     *,
+    partitions_list: Sequence[PartitionSpec] | None = None,
     low_rank_obc: bool | None = None,
     woodbury_obc: bool = False,
     woodbury_cap: bool = False,
@@ -94,12 +102,17 @@ def run_benchmark(
         Energy points (eV) to assemble and solve on the fly.
     overlap_distances : Sequence[float]
         Overlap distances (in Angstrom) to sweep.
-    domain_sizes : Sequence[float]
-        Target transport-axis subdomain lengths (in Angstrom) to sweep.
+    domain_sizes : Sequence[DomainSizeSpec] or None
+        Target 3D subdomain lengths ``(da, db, dc)`` (in Angstrom) along
+        lattice vectors ``(a, b, c)`` to sweep (``None`` on an axis means no
+        splitting). Mutually exclusive with ``partitions_list``.
     cap_strengths : Sequence[float]
         Quadratic CAP strengths (eV) to sweep.
     chunk_sizes : Sequence[int | None]
         Block GMRES RHS chunk sizes (``None`` solves all columns at once).
+    partitions_list : Sequence[PartitionSpec], optional
+        Explicit 3D partition counts ``(pa, pb, pc)`` along lattice vectors
+        ``(a, b, c)`` to sweep. Mutually exclusive with ``domain_sizes``.
     low_rank_obc : bool, optional
         If provided, overrides ``config.qtbm.low_rank_obc``.
     solver_factory : Callable[[], WFSolver], optional
@@ -155,6 +168,13 @@ def run_benchmark(
             print(f"Skipping missing device config: {config_path}", flush=True)
         return None
 
+    if (domain_sizes is None) == (partitions_list is None):
+        raise ValueError("Specify exactly one of 'domain_sizes' or 'partitions_list'.")
+    if domain_sizes is not None and len(domain_sizes) == 0:
+        raise ValueError("domain_sizes must be non-empty when provided.")
+    if partitions_list is not None and len(partitions_list) == 0:
+        raise ValueError("partitions_list must be non-empty when provided.")
+
     if split_reflected and not split_contacts:
         raise ValueError("--split-reflected requires --split-contacts.")
 
@@ -192,6 +212,16 @@ def run_benchmark(
         device_out_dir.mkdir(parents=True, exist_ok=True)
     sync_and_barrier(subcomm)
 
+    if partitions_list is not None:
+        split_specs: list[tuple[DomainSizeSpec | None, PartitionSpec]] = [
+            (None, p) for p in partitions_list
+        ]
+    else:
+        assert domain_sizes is not None
+        split_specs = [
+            (d, infer_partitions(system.lattice_vectors, d)) for d in domain_sizes
+        ]
+
     obc_tag = format_obc_tag(
         low_rank_obc=system.low_rank_obc,
         woodbury_obc=system.woodbury_obc,
@@ -205,7 +235,12 @@ def run_benchmark(
         woodbury_obc=system.woodbury_obc,
         woodbury_cap=woodbury_cap,
         woodbury_rhs_chunk_size=woodbury_rhs_chunk_size,
-        domain_size=[float(d) for d in domain_sizes],
+        domain_size=(
+            [format_domain_size(d) for d in domain_sizes]
+            if domain_sizes is not None
+            else None
+        ),
+        partitions=[format_partitions(p) for _, p in split_specs],
         overlap=[float(o) for o in overlap_distances],
         cap_strength=[float(c) for c in cap_strengths],
         chunk_size=list(chunk_sizes),
@@ -227,19 +262,26 @@ def run_benchmark(
         / f"only_schwarz_benchmark_{system.name}_{run_tag}.out",
     )
 
-    # Build and verify all (overlap, domain_size) partitions and redistributors once.
+    # Build and verify all (overlap, split) partitions and redistributors once.
     partition_configs = []
     for overlap in overlap_distances:
-        for domain_size in domain_sizes:
+        for dom_spec, part_spec in split_specs:
             partitions, overlapping, redistributor = build_verified_partition(
                 system,
-                domain_size,
                 overlap,
+                domain_size=dom_spec,
+                partitions=part_spec if dom_spec is None else None,
                 save_plot=save_partition_plots,
                 plot_path=device_out_dir,
             )
             partition_configs.append(
-                (overlap, domain_size, partitions, overlapping, redistributor)
+                (
+                    overlap,
+                    format_domain_size(dom_spec),
+                    partitions,
+                    overlapping,
+                    redistributor,
+                )
             )
 
     free_mempool()
@@ -264,64 +306,14 @@ def run_benchmark(
     ) in partition_configs:
         for cap_strength in cap_strengths:
             cap_val = float(cap_strength)
-            base_is_real = (
-                system.system_matrix_is_real
-                if system.low_rank_obc
-                else (
-                    system.bare_system_matrix_is_real if system.woodbury_obc else False
+            precond_is_complex, precond_dtype, subdomain_solver_factory = (
+                resolve_schwarz_dtypes_and_solver_factory(
+                    system,
+                    cap_strength=cap_val,
+                    woodbury_cap=woodbury_cap,
+                    solver_factory=solver_factory,
                 )
             )
-            precond_is_complex = (
-                (cap_val != 0.0) or (not base_is_real) or system.woodbury_obc
-            )
-            precond_dtype = xp.complex128 if precond_is_complex else xp.float64
-
-            bare_subdomain = (system.low_rank_obc or system.woodbury_obc) and (
-                cap_val == 0.0 or woodbury_cap
-            )
-            complex_symmetric_cap = (
-                (system.low_rank_obc or system.woodbury_obc)
-                and base_is_real
-                and cap_val != 0.0
-                and not woodbury_cap
-            )
-            solver_is_complex = (not base_is_real) or (
-                cap_val != 0.0 and not woodbury_cap
-            )
-            solver_dtype = xp.complex128 if solver_is_complex else xp.float64
-
-            if solver_factory is not None:
-                subdomain_solver_factory = solver_factory
-            elif xp.__name__ == "cupy":
-                if bare_subdomain:
-                    m_prop = (
-                        "symmetric_indefinite"
-                        if base_is_real
-                        else "hermitian_indefinite"
-                    )
-                    m_view = "upper"
-                elif complex_symmetric_cap:
-                    # Real symmetric A_0 + imaginary diagonal CAP i*D is
-                    # complex symmetric (A^T = A), enabling upper LDL^T.
-                    m_prop = "symmetric_indefinite"
-                    m_view = "upper"
-                else:
-                    m_prop = "general"
-                    m_view = "full"
-
-                def subdomain_solver_factory(
-                    _dtype=solver_dtype, _prop=m_prop, _view=m_view
-                ) -> WFSolver:
-                    return cuDSS(
-                        matrix_dtype=_dtype,
-                        matrix_property=_prop,
-                        matrix_view=_view,
-                    )
-
-            else:
-
-                def subdomain_solver_factory(_dtype=solver_dtype) -> WFSolver:
-                    return SuperLU(matrix_dtype=_dtype)
 
             with SchwarzPreconditioner(
                 overlapping,
@@ -633,9 +625,9 @@ def run_benchmark(
                                     energy=res.energy,
                                     sample=sample_idx,
                                     reanalyzed=res.reanalyzed,
-                                    domain_size=float(domain_size),
+                                    domain_size=domain_size,
                                     overlap=float(overlap),
-                                    partitions="x".join(str(p) for p in partitions),
+                                    partitions=format_partitions(partitions),
                                     n_domains=overlapping.n_domains,
                                     cap_strength=cap_val,
                                     chunk_size=(
@@ -913,12 +905,28 @@ def _parse_args() -> argparse.Namespace:
         default=[5.0],  # , 1.0],
         help="Overlap distances (Angstrom).",
     )
-    parser.add_argument(
+    split_group = parser.add_mutually_exclusive_group()
+    split_group.add_argument(
         "--domain-size",
-        type=float,
+        type=parse_domain_size,
         nargs="+",
-        default=[50.0],
-        help="Target subdomain lengths along transport axis (Angstrom).",
+        default=None,
+        help=(
+            "Target 3D subdomain lengths 'axbxc' along lattice vectors (a, b, c) "
+            "in Angstrom (use 0 or none for no split on an axis, e.g. '50x0x0' "
+            "or '50x30x0'). Default: 50x0x0."
+        ),
+    )
+    split_group.add_argument(
+        "--partitions",
+        type=parse_partitions,
+        nargs="+",
+        default=None,
+        help=(
+            "Explicit 3D partition counts 'pxxpyxpz' along lattice vectors "
+            "(a, b, c) (e.g. '8x1x1' or '8x2x1'). Mutually exclusive with "
+            "--domain-size."
+        ),
     )
     parser.add_argument(
         "--cap-strength",
@@ -1018,14 +1026,21 @@ if __name__ == "__main__":
         else [float(e) for e in np.linspace(args.e_min, args.e_max, args.n_energies)]
     )
 
+    domain_sizes = (
+        args.domain_size
+        if args.domain_size is not None
+        else (None if args.partitions is not None else [(50.0, None, None)])
+    )
+
     for path in device_paths:
         run_benchmark(
             path,
             energies=energies,
             overlap_distances=args.overlap,
-            domain_sizes=args.domain_size,
+            domain_sizes=domain_sizes,
             cap_strengths=args.cap_strength,
             chunk_sizes=args.chunk_size,
+            partitions_list=args.partitions,
             low_rank_obc=args.low_rank_obc,
             woodbury_obc=args.woodbury_obc,
             woodbury_cap=args.woodbury_cap,
