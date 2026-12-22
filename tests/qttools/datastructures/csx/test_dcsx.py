@@ -448,13 +448,13 @@ class TestOperations:
     """Tests for the operation on DCSX matrices."""
 
     @pytest.mark.parametrize("rhs_size", [(10,), tuple()])
-    def test_local_matmul(
+    def test_matmul(
         self,
         size: int,
         local_stack_shape: tuple,
         rhs_size: tuple,
     ):
-        """Tests that we can get a tile from a DCSX matrix."""
+        """Tests distributed SpMM on a structurally symmetric DCSX matrix."""
         __, coo, a = _create_coo_dcsx(
             size=size,
             local_stack_shape=local_stack_shape,
@@ -464,18 +464,157 @@ class TestOperations:
         rhs = rng.uniform(size=(size,) + rhs_size) + 1j * rng.uniform(
             size=(size,) + rhs_size
         )
+        start = int(a.row_offsets[comm.block.rank])
+        end = int(a.row_offsets[comm.block.rank + 1])
+        rhs_local = rhs[start:end]
 
-        out = a @ rhs
+        out = a @ rhs_local
 
         dense = coo.toarray()
-
-        dense = dense[
-            a.row_offsets[comm.block.rank] : a.row_offsets[comm.block.rank + 1], :
-        ]
-        ref = dense @ rhs
+        ref = dense[start:end, :] @ rhs
         ref = xp.broadcast_to(ref, local_stack_shape + ref.shape)
 
         assert xp.allclose(out, ref)
+
+    @pytest.mark.parametrize("rhs_size", [(6,), tuple()])
+    def test_matmul_real_matrix_complex_rhs(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+        rhs_size: tuple,
+    ):
+        """Tests distributed SpMM with a real float64 DCSX and complex128 RHS."""
+        __, coo_c, _ = _create_coo_dcsx(
+            size=size,
+            local_stack_shape=local_stack_shape,
+        )
+        coo = sparse.coo_matrix(
+            (coo_c.data.real.astype(xp.float64), (coo_c.row, coo_c.col)),
+            shape=coo_c.shape,
+        )
+        section_sizes, __ = get_section_sizes(size, comm.block.size)
+        row_offsets = np.cumsum([0] + section_sizes)
+        start = int(row_offsets[comm.block.rank])
+        end = int(row_offsets[comm.block.rank + 1])
+        local_sparray = coo.tocsr()[start:end, :]
+        a = DCSX.from_sparray(
+            sparray=local_sparray,
+            local_stack_shape=local_stack_shape,
+            symmetry=None,
+        )
+        a.data = local_sparray.data
+
+        rng = xp.random.default_rng(seed=73)
+        rhs = rng.uniform(size=(size,) + rhs_size) + 1j * rng.uniform(
+            size=(size,) + rhs_size
+        )
+        out = a @ rhs[start:end]
+
+        ref = coo.toarray()[start:end, :] @ rhs
+        ref = xp.broadcast_to(ref, local_stack_shape + ref.shape)
+
+        assert out.dtype == xp.complex128
+        assert xp.allclose(out, ref)
+
+    def test_matmul_reuses_plan_after_data_update(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+    ):
+        """Tests that mutating DCSX.data reuses the cached SpMM plan."""
+        __, coo, a = _create_coo_dcsx(
+            size=size,
+            local_stack_shape=local_stack_shape,
+        )
+        start = int(a.row_offsets[comm.block.rank])
+        end = int(a.row_offsets[comm.block.rank + 1])
+
+        rng = xp.random.default_rng(seed=99)
+        rhs = rng.uniform(size=(size, 4)) + 1j * rng.uniform(size=(size, 4))
+        rhs_local = rhs[start:end]
+
+        out1 = a @ rhs_local
+        plan1 = a._spmm_plan
+        if comm.block.size > 1:
+            assert plan1 is not None
+
+        a.data = a.data * 2.5
+        out2 = a @ rhs_local
+        assert a._spmm_plan is plan1
+        assert xp.allclose(out2, 2.5 * out1)
+
+        ref = coo.toarray()[start:end, :] @ rhs
+        ref = xp.broadcast_to(ref, local_stack_shape + ref.shape)
+        assert xp.allclose(out1, ref)
+
+    def test_matmul_zero_columns_and_diagonal_only(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+    ):
+        """Tests 0-column 2D RHS and diagonal-only DCSX (no halo peers)."""
+        section_sizes, __ = get_section_sizes(size, comm.block.size)
+        row_offsets = np.cumsum([0] + section_sizes)
+        start = int(row_offsets[comm.block.rank])
+        end = int(row_offsets[comm.block.rank + 1])
+
+        diag_vals = xp.arange(1, size + 1, dtype=xp.complex128)
+        coo = sparse.diags(diag_vals, offsets=0, format="csr")
+        local_sp = coo[start:end, :]
+        a = DCSX.from_sparray(
+            sparray=local_sp,
+            local_stack_shape=local_stack_shape,
+            symmetry=None,
+        )
+        a.data = local_sp.data
+
+        # 0-column RHS
+        empty_rhs = xp.empty((end - start, 0), dtype=xp.complex128)
+        out_empty = a @ empty_rhs
+        assert out_empty.shape == local_stack_shape + (end - start, 0)
+
+        # Diagonal-only (no halo peers)
+        rhs = xp.ones((end - start, 3), dtype=xp.complex128)
+        out = a @ rhs
+        expected = diag_vals[start:end, None] * rhs
+        expected = xp.broadcast_to(expected, local_stack_shape + expected.shape)
+        assert xp.allclose(out, expected)
+
+    def test_matmul_invalid_inputs(
+        self,
+        size: int,
+        local_stack_shape: tuple,
+    ):
+        """Tests that symmetric DCSX and structurally asymmetric graphs raise ValueError."""
+        __, __, a_sym = _create_coo_dcsx(
+            size=size,
+            local_stack_shape=local_stack_shape,
+            symmetry="hermitian",
+        )
+        start = int(a_sym.row_offsets[comm.block.rank])
+        end = int(a_sym.row_offsets[comm.block.rank + 1])
+        rhs_local = xp.ones((end - start, 2), dtype=xp.complex128)
+
+        with pytest.raises(ValueError, match="symmetric"):
+            _ = a_sym @ rhs_local
+
+        if comm.block.size > 1 and size >= comm.block.size * 2:
+            # Strictly upper-triangular entry (row 0, col size-1) with no transpose
+            # creates an asymmetric peer graph between rank 0 and rank P-1.
+            rows = xp.array([0], dtype=xp.int64)
+            cols = xp.array([size - 1], dtype=xp.int64)
+            vals = xp.array([1.0 + 0.0j], dtype=xp.complex128)
+            coo_asym = sparse.coo_matrix((vals, (rows, cols)), shape=(size, size))
+            local_sp = coo_asym.tocsr()[start:end, :]
+            a_asym = DCSX.from_sparray(
+                sparray=local_sp,
+                local_stack_shape=local_stack_shape,
+                symmetry=None,
+            )
+            a_asym.data = local_sp.data
+
+            with pytest.raises(ValueError, match="structurally symmetric"):
+                _ = a_asym @ rhs_local
 
 
 @pytest.mark.mpi(min_size=2)

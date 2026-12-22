@@ -778,35 +778,71 @@ class QTBM(TransportSolver):
 
     @staticmethod
     def _spmm(matrix: DCSX | CSX, rhs: NDArray) -> NDArray:
-        """Computes sparse-dense product ``matrix @ rhs`` for complex ``rhs``.
+        """Computes sparse-dense product `matrix @ rhs` for complex `rhs`.
 
-        Handles real (``xp.float64``) sparse matrices by viewing the
+        Handles real (`xp.float64`) sparse matrices by viewing the
         complex right-hand side as a real matrix with twice as many
-        columns.
+        columns. For distributed `DCSX` matrices, `rhs` is expected to be
+        row-distributed across `comm.block` with shape
+        `(matrix.num_rows, num_modes)` and `matrix` must be unsymmetrized
+        with a structurally symmetric sparsity graph.
 
         Parameters
         ----------
         matrix : DCSX | CSX
-            Unsymmetrized sparse matrix of dtype ``complex128`` or
-            ``float64``.
+            Unsymmetrized sparse matrix of dtype `complex128` or
+            `float64`.
         rhs : NDArray
-            Complex dense matrix of shape ``(matrix.num_cols, num_modes)``.
+            Complex dense matrix of shape `(matrix.num_rows, num_modes)`
+            for `DCSX` or `(matrix.num_cols, num_modes)` for `CSX`.
 
         Returns
         -------
         NDArray
-            Complex dense result of shape ``(matrix.num_rows, num_modes)``.
+            Complex dense result of shape `(matrix.num_rows, num_modes)`.
 
         """
         if matrix.dtype == xp.complex128:
             return matrix @ rhs
         if matrix.dtype == xp.float64:
             tmp = xp.ascontiguousarray(rhs).view(xp.float64)
-            tmp = xp.asfortranarray(tmp)
+            if isinstance(matrix, CSX):
+                tmp = xp.asfortranarray(tmp)
             out = matrix @ tmp
             out = xp.ascontiguousarray(out).view(xp.complex128)
             return xp.asfortranarray(out)
         raise ValueError(f"Unsupported matrix dtype: {matrix.dtype}")
+
+    @staticmethod
+    def _gather_contact_wavefunction(
+        phi: NDArray,
+        contact: QTBMContact,
+    ) -> NDArray:
+        """Gathers the wavefunction on a contact's orbitals over `contact.comm`.
+
+        Parameters
+        ----------
+        phi : NDArray
+            Local rows of the row-distributed wavefunction matrix.
+        contact : QTBMContact
+            Contact present on this rank (`contact.comm is not None`).
+
+        Returns
+        -------
+        NDArray
+            Wavefunction evaluated on `contact.orbital_indices` in
+            contact orbital order.
+
+        """
+        phi_local = phi[contact.local_orbital_indices, :]
+        if contact.comm.size == 1:
+            return phi_local[xp.argsort(contact.local_contact_positions)]
+        phi_contact = contact.comm.all_gather_v(phi_local, axis=0)
+        contact_positions = contact.comm.all_gather_v(
+            contact.local_contact_positions,
+            axis=0,
+        )
+        return phi_contact[xp.argsort(contact_positions)]
 
     def _get_injection_slices(
         self,
@@ -958,20 +994,18 @@ class QTBM(TransportSolver):
                 for contact, obc_result in obc_results.items()
             }
 
-            phi_full = comm.block.all_gather_v(phi, axis=0)
+            m_phi = self._spmm(bare_system_matrix, phi)
             threshold = self.config.qtbm.spillover_error_threshold
 
             spillover_errors: dict[QTBMContact, float] = {}
             for contact, obc_result in energy_obc_results.items():
-                m_contact_local = bare_system_matrix.get_tile(
-                    row_ind=contact.local_orbital_indices,
-                )
-                m_phi_local = self._spmm(m_contact_local, phi_full)
+                m_phi_local = m_phi[contact.local_orbital_indices, :]
+                phi_contact = self._gather_contact_wavefunction(phi, contact)
 
                 phi_cont = self._compute_contact_wavefunction(
                     contact=contact,
                     obc_result=obc_result,
-                    phi_contact=phi_full[contact.orbital_indices, :],
+                    phi_contact=phi_contact,
                     injection_slice=injection_slices[contact],
                 )
                 spillover_full = (
@@ -1156,28 +1190,21 @@ class QTBM(TransportSolver):
         overlap_matrix = self.bare_system_matrix.expand_symmetry()
         self.bare_system_matrix.free_data()
 
-        # Compute the DOS
-        # diag(phi^H @ S @ phi)
-        # S @ phi needs to consider that
-        # the overlap matrices are infinite
-
-        # TODO: correctly do distributed SPMM
-        # For now allgather it.
-        phi = comm.block.all_gather_v(phi, axis=0)
-
+        # Compute the DOS: diag(phi^H @ S @ phi).
+        # S @ phi uses distributed halo-exchange SpMM on local `phi`.
         phi_ortho = self._spmm(overlap_matrix, phi)
 
         # Account for the spill over from the contacts
         # i.e. since it assumed that matrices are infinite.
 
         for contact, obc_result in obc_results.items():
-            orbital_indices = contact.orbital_indices
             local_orbital_indices = contact.local_orbital_indices
+            phi_contact = self._gather_contact_wavefunction(phi, contact)
 
             phi_cont = self._compute_contact_wavefunction(
                 contact=contact,
                 obc_result=obc_result,
-                phi_contact=phi[orbital_indices, :],
+                phi_contact=phi_contact,
                 injection_slice=injection_slices[contact],
             )
 
@@ -1201,14 +1228,8 @@ class QTBM(TransportSolver):
 
             injection_segment = injection_slices[contact]
 
-            # Get the wavefunctions of the contact
+            # Local rows of the wavefunctions for this contact
             phi_c = phi[:, injection_segment]
-            phi_c = phi_c[
-                self.device.row_offsets[comm.block.rank] : self.device.row_offsets[
-                    comm.block.rank + 1
-                ],
-                :,
-            ]
 
             # Get the "orthogonalized" wavefunction of the contact
             phi_c_ortho = phi_ortho[:, injection_segment]

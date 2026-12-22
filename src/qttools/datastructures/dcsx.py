@@ -11,6 +11,7 @@ from scipy.sparse import get_index_dtype
 
 from qttools import NDArray, sparse, xp
 from qttools.comm import comm
+from qttools.comm.comm import _SubCommunicator
 from qttools.datastructures.csx import CSX, symmetry_ops
 from qttools.datastructures.csx_routines import make_canonical_coo
 from qttools.utils.gpu_utils import free_mempool, get_host
@@ -18,13 +19,104 @@ from qttools.utils.gpu_utils import free_mempool, get_host
 
 @dataclass(frozen=True)
 class _SymmetryExpandPlan:
-    """Host-resident ``int32`` scatter plan for zero-sort symmetry expansion."""
+    """Host-resident `int32` scatter plan for zero-sort symmetry expansion."""
 
     nnz_expanded: int
     dst_self: np.ndarray
     dst_local: np.ndarray
     local_indices: np.ndarray
     dst_recv: dict[int, np.ndarray]
+
+
+@dataclass(frozen=True)
+class _SpmmPlan:
+    """Cached halo-exchange and compact-column SpMM plan for a structurally
+    symmetric, unsymmetrized `DCSX` matrix.
+    """
+
+    n_compact: int
+    local_slice: slice
+    recv_slices: dict[int, slice]
+    send_indices: dict[int, NDArray]
+    compact_col_ind: NDArray
+
+
+def _as_nccl_view(arr: NDArray, *, allow_copy: bool = True) -> NDArray:
+    """Returns a C-contiguous NCCL-compatible real view of `arr`."""
+    if not arr.flags.c_contiguous:
+        if not allow_copy:
+            raise ValueError(
+                "Receive buffer must be C-contiguous for NCCL communication."
+            )
+        arr = xp.ascontiguousarray(arr)
+    if xp.iscomplexobj(arr):
+        real_dtype = xp.real(xp.empty(0, dtype=arr.dtype)).dtype
+        return arr.view(real_dtype)
+    return arr
+
+
+def _exchange_symmetric_buffers(
+    subcomm: _SubCommunicator,
+    send_bufs: dict[int, NDArray],
+    recv_bufs: dict[int, NDArray],
+) -> None:
+    """Exchanges matched point-to-point buffers for a symmetric peer graph.
+
+    Supports all `qttools.comm` backends (`nccl`, `device_mpi`, and
+    `host_mpi`). Both `send_bufs` and `recv_bufs` must contain the same
+    set of peer ranks.
+
+    Parameters
+    ----------
+    subcomm : _SubCommunicator
+        Communicator across which buffers are exchanged.
+    send_bufs : dict[int, NDArray]
+        Mapping `peer_rank -> contiguous send buffer`.
+    recv_bufs : dict[int, NDArray]
+        Mapping `peer_rank -> preallocated contiguous receive buffer`.
+
+    """
+    active_peers = sorted(
+        p for p in send_bufs if send_bufs[p].size > 0 or recv_bufs[p].size > 0
+    )
+    if not active_peers:
+        return
+
+    backend = subcomm._backend
+    if backend == "host_mpi":
+        for p in active_peers:
+            subcomm.send_recv(
+                xp.ascontiguousarray(send_bufs[p]),
+                dest=p,
+                recvbuf=recv_bufs[p],
+                source=p,
+                backend="host_mpi",
+            )
+        return
+
+    use_nccl_view = backend == "nccl"
+    prepared_recvs = {
+        p: (
+            _as_nccl_view(recv_bufs[p], allow_copy=False)
+            if use_nccl_view
+            else recv_bufs[p]
+        )
+        for p in active_peers
+    }
+    prepared_sends = {
+        p: (
+            _as_nccl_view(send_bufs[p], allow_copy=True)
+            if use_nccl_view
+            else xp.ascontiguousarray(send_bufs[p])
+        )
+        for p in active_peers
+    }
+    requests = []
+    subcomm.group_start(backend)
+    for p in active_peers:
+        requests.append(subcomm.irecv(prepared_recvs[p], source=p, backend=backend))
+        requests.append(subcomm.isend(prepared_sends[p], dest=p, backend=backend))
+    subcomm.group_end(backend, requests)
 
 
 class DCSX:
@@ -100,6 +192,7 @@ class DCSX:
         self.num_neighbour_indices: NDArray | None = None
         self.neighbour_indices: dict[int, NDArray] | None = None
         self._expand_plan: _SymmetryExpandPlan | None = None
+        self._spmm_plan: _SpmmPlan | None = None
 
     def __getattr__(self, name: str):
         if name in self._DELEGATED:
@@ -678,29 +771,254 @@ class DCSX:
 
         return dcsx
 
+    def _build_spmm_plan(self) -> _SpmmPlan:
+        """Builds and validates the cached halo-exchange plan for distributed SpMM.
+
+        This method assumes a **structurally symmetric sparsity graph**
+        (i.e. `A_ij != 0` if and only if `A_ji != 0`), even when the
+        numerical matrix entries are non-symmetric. Because of structural
+        symmetry, each rank determines both the unique halo columns it
+        needs from each peer and the exact local rows each peer needs from
+        it purely locally, with no index communication. A lightweight
+        collective peer-count check validates symmetry across `comm.block`.
+
+        Returns
+        -------
+        _SpmmPlan
+            Cached halo-exchange and compact-column SpMM plan.
+
+        Raises
+        ------
+        ValueError
+            If `self.symmetry is not None` or if the peer halo counts are
+            not structurally symmetric across `comm.block`.
+
+        """
+        if self.symmetry is not None:
+            raise ValueError(
+                "Distributed SpMM requires an unsymmetrized matrix (symmetry=None). "
+                "Call expand_symmetry() first."
+            )
+
+        my_rank = comm.block.rank
+        comm_size = comm.block.size
+        row_offsets = self.row_offsets
+        local_lo = int(row_offsets[my_rank])
+        local_hi = int(row_offsets[my_rank + 1])
+
+        if self.nnz > 0:
+            unique_cols = xp.unique(self.col_ind)
+            bounds = get_host(
+                xp.searchsorted(
+                    unique_cols,
+                    xp.asarray(row_offsets, dtype=unique_cols.dtype),
+                )
+            )
+        else:
+            unique_cols = xp.empty(0, dtype=self.index_type)
+            bounds = np.zeros(comm_size + 1, dtype=np.int64)
+
+        recv_slices: dict[int, slice] = {}
+        send_indices: dict[int, NDArray] = {}
+        halo_global_parts: list[NDArray] = []
+        recv_counts_local = np.zeros((1, comm_size), dtype=np.int64)
+        send_counts_local = np.zeros((1, comm_size), dtype=np.int64)
+
+        cursor = 0
+        local_slice = slice(0, 0)
+        for p in range(comm_size):
+            if p == my_rank:
+                local_slice = slice(cursor, cursor + self.num_rows)
+                cursor += self.num_rows
+                continue
+
+            b0, b1 = int(bounds[p]), int(bounds[p + 1])
+            n_recv = b1 - b0
+            if n_recv > 0:
+                recv_slices[p] = slice(cursor, cursor + n_recv)
+                cursor += n_recv
+                halo_global_parts.append(unique_cols[b0:b1])
+                recv_counts_local[0, p] = n_recv
+
+                p_lo = int(row_offsets[p])
+                p_hi = int(row_offsets[p + 1])
+                mask_p = (self.col_ind >= p_lo) & (self.col_ind < p_hi)
+                send_idx = xp.unique(self.row_ind[mask_p])
+                send_indices[p] = send_idx
+                send_counts_local[0, p] = int(send_idx.size)
+
+        n_compact = cursor
+
+        # Validate structural symmetry of the peer communication graph.
+        all_recv_counts = np.empty((comm_size, comm_size), dtype=np.int64)
+        all_send_counts = np.empty((comm_size, comm_size), dtype=np.int64)
+        comm.block.all_gather(recv_counts_local, all_recv_counts, backend="device_mpi")
+        comm.block.all_gather(send_counts_local, all_send_counts, backend="device_mpi")
+        if not np.array_equal(all_send_counts, all_recv_counts.T):
+            raise ValueError(
+                "Distributed DCSX SpMM requires a structurally symmetric sparsity "
+                "graph (A_ij != 0 iff A_ji != 0), but peer halo counts are "
+                "asymmetric across comm.block."
+            )
+
+        # Remap global column indices into rank-ordered compact indices
+        # [halo < my_rank, local my_rank, halo > my_rank], preserving
+        # canonical sorted CSR column order and allowing zero-copy reuse
+        # of `self.data` and `self._csx._row_ptr`.
+        if self.nnz == 0:
+            compact_col_ind = xp.empty(0, dtype=self.index_type)
+        elif not halo_global_parts:
+            compact_col_ind = (self.col_ind - local_lo).astype(
+                self.index_type, copy=False
+            )
+        else:
+            halo_global_cols = xp.concatenate(halo_global_parts)
+            compact_col_ind = xp.empty(self.nnz, dtype=self.index_type)
+            is_local = (self.col_ind >= local_lo) & (self.col_ind < local_hi)
+            compact_col_ind[is_local] = (
+                self.col_ind[is_local] - local_lo + local_slice.start
+            ).astype(self.index_type, copy=False)
+            is_remote = ~is_local
+            pos = xp.searchsorted(halo_global_cols, self.col_ind[is_remote])
+            compact_col_ind[is_remote] = xp.where(
+                pos < local_slice.start,
+                pos,
+                pos + self.num_rows,
+            ).astype(self.index_type, copy=False)
+
+        return _SpmmPlan(
+            n_compact=n_compact,
+            local_slice=local_slice,
+            recv_slices=recv_slices,
+            send_indices=send_indices,
+            compact_col_ind=compact_col_ind,
+        )
+
+    def prepare_spmm(self) -> None:
+        """Precomputes and caches the distributed SpMM halo-exchange plan.
+
+        Must be called collectively across `comm.block`. Only applicable to
+        unsymmetrized (`symmetry=None`) matrices with a **structurally
+        symmetric sparsity graph** (`A_ij != 0` iff `A_ji != 0`). When
+        `comm.block.size == 1`, this is a no-op (after validating
+        `symmetry is None`).
+
+        """
+        if self.symmetry is not None:
+            raise ValueError(
+                "Distributed SpMM requires an unsymmetrized matrix (symmetry=None). "
+                "Call expand_symmetry() first."
+            )
+        if comm.block.size > 1 and self._spmm_plan is None:
+            self._spmm_plan = self._build_spmm_plan()
+
     def __matmul__(self, other: NDArray) -> NDArray:
-        """Matrix multiplication with a 1D or 2D array.
+        """Distributed matrix multiplication with a row-distributed 1D or 2D array.
+
+        Exchanges only the unique halo rows of `other` needed by each
+        rank's off-rank columns via point-to-point communication over
+        `comm.block`, then evaluates the local CSR SpMM using a cached
+        rank-ordered compact-column mapping (zero-copy on `self.data`).
 
         Note
         ----
-        This method currently only implements local matrix
-        multiplication. This means `other` is expected to be a local
-        array on each rank.
+        This method only supports unsymmetrized (`symmetry=None`) matrices
+        whose sparsity pattern is **structurally symmetric** (`A_ij != 0`
+        if and only if `A_ji != 0`), although numerical values may be
+        non-symmetric. Structural symmetry allows both send and receive
+        halo indices to be derived locally without exchanging index arrays.
+
+        Note
+        ----
+        `other` must be row-distributed across `comm.block` with the same
+        row partitioning (`self.row_offsets`) as this matrix, i.e.,
+        `other.shape[0] == self.num_rows`. When `comm.block.size == 1`,
+        no communication is performed.
 
         Parameters
         ----------
         other : NDArray
-            The array to multiply the matrix by. Can be either a 1D
-            array of shape (cols,) or a 2D array of shape (cols, N).
+            Row-distributed array of shape `(self.num_rows,)` or
+            `(self.num_rows, N)`.
 
         Returns
         -------
         NDArray
-            The result of the matrix multiplication. Will have the shape
+            Local rows of the matrix product, with shape
             `self.local_stack_shape + (self.num_rows,) + other.shape[1:]`.
 
         """
-        return self._csx @ other
+        if self.symmetry is not None:
+            raise ValueError("Cannot multiply a symmetric matrix. Unsymmetrize first.")
+
+        if other.ndim not in (1, 2):
+            raise ValueError("Other must be a 1D or 2D array.")
+
+        if other.shape[0] != self.num_rows:
+            raise ValueError(
+                f"Other must have {self.num_rows} local rows to match DCSX "
+                f"distribution, got {other.shape[0]}."
+            )
+
+        if comm.block.size == 1:
+            return self._csx @ other
+
+        if other.ndim == 2 and other.shape[1] == 0:
+            return xp.empty(
+                self.local_stack_shape + (self.num_rows, 0),
+                dtype=xp.result_type(self.dtype, other.dtype),
+            )
+
+        if xp.issubdtype(self.dtype, xp.floating) and xp.iscomplexobj(other):
+            is_1d = other.ndim == 1
+            other_2d = other[:, None] if is_1d else other
+            out_dtype = xp.result_type(self.dtype, other_2d.dtype)
+            real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
+            other_real = xp.ascontiguousarray(
+                other_2d.astype(out_dtype, copy=False)
+            ).view(real_dtype)
+            out_real = self @ other_real
+            out = xp.ascontiguousarray(out_real, dtype=real_dtype).view(out_dtype)
+            return out[..., 0] if is_1d else out
+
+        plan = self._spmm_plan
+        if plan is None:
+            plan = self._build_spmm_plan()
+            self._spmm_plan = plan
+
+        if self._csx._row_ptr is None:
+            self._csx._row_ptr = xp.searchsorted(
+                self.row_ind, xp.arange(self.num_rows + 1)
+            ).astype(self.index_type)
+
+        x_compact = xp.empty((plan.n_compact,) + other.shape[1:], dtype=other.dtype)
+        if self.num_rows > 0:
+            x_compact[plan.local_slice] = other
+
+        if plan.send_indices:
+            send_bufs = {
+                p: xp.ascontiguousarray(other[idx])
+                for p, idx in plan.send_indices.items()
+            }
+            recv_bufs = {p: x_compact[slc] for p, slc in plan.recv_slices.items()}
+            _exchange_symmetric_buffers(comm.block, send_bufs, recv_bufs)
+
+        out = xp.empty(
+            self.local_stack_shape + (self.num_rows,) + other.shape[1:],
+            dtype=xp.result_type(self.dtype, other.dtype),
+        )
+        if self.num_rows == 0:
+            return out
+
+        for idx in np.ndindex(self.local_stack_shape):
+            _mat = sparse.csr_matrix(
+                (self.data[idx], plan.compact_col_ind, self._csx._row_ptr),
+                shape=(self.num_rows, plan.n_compact),
+                copy=False,
+            )
+            out[idx] = _mat.dot(x_compact)
+
+        return out
 
     @classmethod
     def from_sparray(

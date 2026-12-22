@@ -222,6 +222,10 @@ class CoarsePreconditioner(LinearOperator):
         if self._n_coarse == 0:
             return sparse.csc_matrix((0, 0), dtype=self._dtype), None
 
+        a_takes_local = isinstance(a_op, DCSX) or bool(
+            getattr(a_op, "is_distributed_input", False)
+        )
+
         with profiler.profile_range(
             label="CoarsePreconditioner: project", level="default"
         ):
@@ -230,7 +234,7 @@ class CoarsePreconditioner(LinearOperator):
                 for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
                     j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
                     p_chunk = self._prolongation[:, j0:j1].toarray()
-                    if self._is_distributed:
+                    if self._is_distributed and not a_takes_local:
                         assert self.comm is not None
                         p_chunk = _all_gather_rows(
                             p_chunk, self.comm, self._uniform_rows, self._gather_mask
@@ -251,7 +255,7 @@ class CoarsePreconditioner(LinearOperator):
                 for j0 in range(0, self._n_coarse, _PROJECTION_CHUNK_SIZE):
                     j1 = min(j0 + _PROJECTION_CHUNK_SIZE, self._n_coarse)
                     p_chunk = self._prolongation[:, j0:j1].toarray()
-                    if self._is_distributed:
+                    if self._is_distributed and not a_takes_local:
                         assert self.comm is not None
                         p_chunk = _all_gather_rows(
                             p_chunk, self.comm, self._uniform_rows, self._gather_mask

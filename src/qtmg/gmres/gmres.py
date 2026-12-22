@@ -37,6 +37,11 @@ def _balanced_chunk_bounds(m: int, max_chunk_size: int) -> list[tuple[int, int]]
     return bounds
 
 
+def _accepts_distributed_input(op: Any) -> bool:
+    """Returns whether `op` handles row-distributed input vectors directly."""
+    return isinstance(op, DCSX) or bool(getattr(op, "is_distributed_input", False))
+
+
 def _apply_op(
     op: sparse.spmatrix | LinearOperator | DCSX | NDArray | Callable | None,
     x: NDArray,
@@ -560,16 +565,6 @@ class BlockGMRES:
             assert self.comm is not None
             row_counts = _gather_row_counts(n_local, self.comm)
             n_global = int(np.sum(row_counts))
-            uniform_rows = bool(np.all(row_counts == row_counts[0]))
-            if uniform_rows:
-                gather_mask = None
-            else:
-                max_count = int(np.max(row_counts))
-                gather_mask = xp.zeros(max_count * self.comm.size, dtype=bool)
-                for r in range(self.comm.size):
-                    gather_mask[max_count * r : max_count * r + int(row_counts[r])] = (
-                        True
-                    )
 
             if isinstance(A, DCSX) and A.symmetry is not None:
                 raise ValueError(
@@ -589,10 +584,27 @@ class BlockGMRES:
                     f"{(n_local, n_local)} or {(n_local, n_global)}."
                 )
 
-            def apply_a(x: NDArray) -> NDArray:
-                assert self.comm is not None
-                x_global = _all_gather_rows(x, self.comm, uniform_rows, gather_mask)
-                return _apply_op(A, x_global)
+            if _accepts_distributed_input(A):
+
+                def apply_a(x: NDArray) -> NDArray:
+                    return _apply_op(A, x)
+
+            else:
+                uniform_rows = bool(np.all(row_counts == row_counts[0]))
+                if uniform_rows:
+                    gather_mask = None
+                else:
+                    max_count = int(np.max(row_counts))
+                    gather_mask = xp.zeros(max_count * self.comm.size, dtype=bool)
+                    for r in range(self.comm.size):
+                        gather_mask[
+                            max_count * r : max_count * r + int(row_counts[r])
+                        ] = True
+
+                def apply_a(x: NDArray) -> NDArray:
+                    assert self.comm is not None
+                    x_global = _all_gather_rows(x, self.comm, uniform_rows, gather_mask)
+                    return _apply_op(A, x_global)
 
         else:
             row_counts = None

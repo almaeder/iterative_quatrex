@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from qttools import NDArray, sparse, xp
+from qttools.comm import comm as qttools_comm
+from qttools.comm.comm import _SubCommunicator
 from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 
@@ -657,6 +659,22 @@ def _combine_cores(
     return c_2d, None
 
 
+def _all_reduce_sum(arr: NDArray, subcomm: _SubCommunicator | None) -> NDArray:
+    """Sums an array across all ranks in `subcomm` (NCCL-safe for complex)."""
+    if subcomm is None or subcomm.size == 1:
+        return arr
+    send = xp.ascontiguousarray(arr)
+    if xp.iscomplexobj(send):
+        real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
+        send_real = send.view(real_dtype)
+        recv_real = xp.empty_like(send_real)
+        subcomm.all_reduce(send_real, recv_real, op="sum")
+        return recv_real.view(send.dtype)
+    recv = xp.empty_like(send)
+    subcomm.all_reduce(send, recv, op="sum")
+    return recv
+
+
 class LowRankOperator(LinearOperator):
     """Linear operator :math:`A = A_0 + U C V` with two-step application.
 
@@ -670,6 +688,12 @@ class LowRankOperator(LinearOperator):
     :class:`~qtmg.schwarz.schwarz.SchwarzPreconditioner`,
     :class:`~qtmg.basis.coarse_solve.CoarsePreconditioner`, and
     :mod:`qtmg.pipelines`).
+
+    When `base` is a row-distributed `DCSX` (`comm.block.size > 1`) and
+    `local_rows` is provided, applying this operator accepts row-distributed
+    `x` of shape `(n_local,)` or `(n_local, p)` directly (using `DCSX`'s
+    halo-exchange SpMM, which requires a structurally symmetric sparsity
+    graph on `base`, and a small `(rank, p)` all-reduce for `V x`).
 
     Parameters
     ----------
@@ -685,6 +709,9 @@ class LowRankOperator(LinearOperator):
     dtype : data-type, optional
         Operator data type. Defaults to promoting ``base.dtype`` and
         ``update.dtype``.
+    comm : _SubCommunicator, optional
+        Subcommunicator used for the distributed low-rank reduction when
+        `base` is a distributed `DCSX`. Defaults to `qttools.comm.comm.block`.
 
     """
 
@@ -695,6 +722,7 @@ class LowRankOperator(LinearOperator):
         *,
         local_rows: tuple[int, int] | None = None,
         dtype: Any = None,
+        comm: _SubCommunicator | None = None,
     ) -> None:
         shape = tuple(int(s) for s in base.shape)
         if len(shape) != 2:
@@ -740,12 +768,94 @@ class LowRankOperator(LinearOperator):
         )
         self._local_update: LowRankUpdate | None = local_update
 
+        subcomm = comm if comm is not None else getattr(qttools_comm, "block", None)
+        self._comm: _SubCommunicator | None = subcomm
+        self._is_distributed_input: bool = (
+            isinstance(base, DCSX)
+            and self.local_rows is not None
+            and subcomm is not None
+            and subcomm.size > 1
+        )
+        self._local_v: sparse.spmatrix | NDArray | None = None
+        if (
+            self._is_distributed_input
+            and self._local_update is not None
+            and self._local_update.rank > 0
+        ):
+            assert self.local_rows is not None
+            start, end = self.local_rows
+            v = self._local_update.v
+            if sparse.issparse(v):
+                self._local_v = v.tocsc()[:, start:end].tocsr()
+            else:
+                self._local_v = v[:, start:end]
+
+    @property
+    def is_distributed_input(self) -> bool:
+        """Whether applying this operator expects row-distributed local `x`."""
+        return self._is_distributed_input
+
+    def _apply_distributed_update(self, x: NDArray) -> NDArray:
+        """Applies distributed `(U_local C V) x` to row-distributed `x`."""
+        assert self._local_update is not None
+        assert self._local_v is not None
+        x_arr = xp.asarray(x)
+        is_1d = x_arr.ndim == 1
+        out_dtype = xp.result_type(self._local_update.dtype, x_arr.dtype)
+        x_2d = x_arr[:, None] if is_1d else x_arr
+        if x_2d.shape[1] == 0:
+            return xp.empty((self.shape[0], 0), dtype=out_dtype)
+
+        vx_local = real_aware_spmm(self._local_v, x_2d)
+        vx = _all_reduce_sum(vx_local, self._comm)
+
+        if sparse.issparse(self._local_update.u) and self._local_update.u.nnz == 0:
+            out_shape = (self.shape[0],) if is_1d else (self.shape[0], x_2d.shape[1])
+            return xp.zeros(out_shape, dtype=out_dtype)
+
+        c = self._local_update.get_c()
+        if c is None:
+            cvx = vx
+        elif c.ndim == 1:
+            cvx = c[:, None] * vx
+        else:
+            cvx = c @ vx
+
+        y = real_aware_spmm(self._local_update.u, cvx).astype(out_dtype, copy=False)
+        return y[:, 0] if is_1d else y
+
     @profiler.profile(label="LowRankOperator: apply", level="debug")
     def _apply(self, x: NDArray) -> NDArray:
+        if self._is_distributed_input:
+            x_arr = xp.asarray(x)
+            if x_arr.shape[0] != self.shape[0]:
+                raise ValueError(
+                    f"Expected local input with {self.shape[0]} rows, got {x_arr.shape[0]}."
+                )
+            y = real_aware_spmm(self.base, x_arr)
+            if self._local_update is not None and self._local_update.rank > 0:
+                y = y + self._apply_distributed_update(x_arr)
+            return y.astype(xp.result_type(self.dtype, x_arr.dtype), copy=False)
+
         y = real_aware_spmm(self.base, x)
         if self._local_update is not None and self._local_update.rank > 0:
             y = y + self._local_update.apply(x)
         return y.astype(xp.result_type(self.dtype, xp.asarray(x).dtype), copy=False)
+
+    def __matmul__(self, x: NDArray) -> NDArray:
+        if self._is_distributed_input:
+            return self._apply(x)
+        return super().__matmul__(x)
+
+    def matvec(self, x: NDArray) -> NDArray:
+        if self._is_distributed_input:
+            return self._apply(x)
+        return super().matvec(x)
+
+    def matmat(self, X: NDArray) -> NDArray:
+        if self._is_distributed_input:
+            return self._apply(X)
+        return super().matmat(X)
 
     def _matvec(self, x: NDArray) -> NDArray:
         return self._apply(x)

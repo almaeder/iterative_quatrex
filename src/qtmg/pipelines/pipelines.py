@@ -432,7 +432,10 @@ class MultiplicativePreconditioner(LinearOperator):
 
     def _apply_a(self, z: NDArray) -> NDArray:
         assert self._a is not None
-        if self._is_distributed:
+        if self._is_distributed and not (
+            isinstance(self._a, DCSX)
+            or bool(getattr(self._a, "is_distributed_input", False))
+        ):
             assert self.comm is not None
             z_global = _all_gather_rows(
                 z, self.comm, self._uniform_rows, self._gather_mask

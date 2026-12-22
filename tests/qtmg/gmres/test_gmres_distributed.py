@@ -276,3 +276,60 @@ def test_distributed_invalid_arguments():
         BlockGMRES(comm=comm.block).solve(
             a_global[start:end, :], xp.ones((end - start + 1, 2), dtype=xp.complex128)
         )
+
+
+def test_distributed_dcsx_and_low_rank_skip_allgather(monkeypatch):
+    """BlockGMRES uses distributed SpMM without allgathering for DCSX and LowRankOperator."""
+    import qtmg.gmres.gmres as gmres_mod
+    from qtmg.woodbury import LowRankBlock, LowRankOperator, LowRankUpdate
+
+    _configure_block_comm(comm.size)
+    n = 24
+    start, end = _row_slice(n)
+
+    def _forbid_allgather(*args, **kwargs):
+        raise AssertionError(
+            "_all_gather_rows must not be called for DCSX/LowRankOperator"
+        )
+
+    monkeypatch.setattr(gmres_mod, "_all_gather_rows", _forbid_allgather)
+
+    # 1. Plain DCSX
+    a_global = _tridiag_matrix(n, xp.float64)
+    a_dcsx = DCSX.from_sparray(a_global[start:end, :], symmetry=None)
+    b_global = _random_array((n, 3), xp.complex128, seed=314)
+
+    x_local, info = gmres(
+        a_dcsx, b_global[start:end, :], rtol=1e-10, restart=10, comm=comm.block
+    )
+    assert info == 0
+    x_gathered = comm.block.all_gather_v(x_local, axis=0)
+    xp.testing.assert_allclose(a_global @ x_gathered, b_global, atol=1e-8)
+
+    # 2. LowRankOperator wrapping DCSX
+    rng = np.random.default_rng(315)
+    u = xp.asarray(rng.standard_normal((4, 2)) + 1j * rng.standard_normal((4, 2)))
+    v = xp.asarray(rng.standard_normal((2, 4)) + 1j * rng.standard_normal((2, 4)))
+    eig = xp.asarray([2.0 + 0.5j, 1.8 + 0.6j])
+    obc_update = LowRankUpdate.from_blocks(
+        [
+            LowRankBlock(
+                row_indices=xp.arange(0, 4, dtype=xp.int64),
+                col_indices=xp.arange(0, 4, dtype=xp.int64),
+                u=u,
+                v=v,
+                c_inv=-eig,
+            )
+        ],
+        shape=(n, n),
+    )
+    a_lr = LowRankOperator(a_dcsx, obc_update, local_rows=(start, end), comm=comm.block)
+    assert a_lr.is_distributed_input
+
+    x_lr_local, info_lr = gmres(
+        a_lr, b_global[start:end, :], rtol=1e-10, restart=10, comm=comm.block
+    )
+    assert info_lr == 0
+    x_lr_gathered = comm.block.all_gather_v(x_lr_local, axis=0)
+    a_full_dense = a_global.toarray().astype(xp.complex128) + obc_update.to_dense()
+    xp.testing.assert_allclose(a_full_dense @ x_lr_gathered, b_global, atol=1e-8)
