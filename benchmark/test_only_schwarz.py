@@ -80,6 +80,7 @@ def run_benchmark(
     solver_factory: Callable[[], WFSolver] | None = None,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
+    append: bool = False,
     rtol: float = 1e-6,
     restart: int = 100,
     maxiter: int = 100,
@@ -124,6 +125,10 @@ def run_benchmark(
     csv_path : Path, optional
         Explicit path for the output CSV file. Defaults to a descriptive
         filename under ``output_dir / device_name``.
+    append : bool, optional
+        If ``True``, appends rows to an existing CSV file at ``csv_path``.
+        If ``False`` (default), overwrites any existing CSV file at the
+        start of the run so plots reflect only the current run.
     rtol : float, optional
         Relative GMRES convergence tolerance.
     restart : int, optional
@@ -255,6 +260,11 @@ def run_benchmark(
         csv_path = device_out_dir / f"schwarz_{system.name}_{run_tag}.csv"
     else:
         csv_path = Path(csv_path)
+
+    if not append:
+        if comm.rank == 0 and csv_path.exists():
+            csv_path.unlink()
+        sync_and_barrier(subcomm)
 
     profiler = Profiler()
     profiler.set_parameters(
@@ -977,9 +987,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--csv-path",
         type=Path,
-        default=Path(
-            "/ritom/scratch/cscs/amaeder/tests_with_jiang/iterative_quatrex/benchmark/schwarz.csv"
-        ),
+        default=None,
+        help="Explicit CSV output path (defaults to <output-dir>/<device>/schwarz_*.csv).",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Append to an existing CSV file instead of overwriting it.",
     )
     parser.add_argument("--warmup", action="store_true")
     parser.add_argument(
@@ -1010,12 +1024,12 @@ if __name__ == "__main__":
         # Path(
         #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
         # ),
-        Path(
-            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
-        ),
         # Path(
-        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         # ),
+        Path(
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
         # ),
@@ -1032,7 +1046,7 @@ if __name__ == "__main__":
         else (None if args.partitions is not None else [(50.0, None, None)])
     )
 
-    for path in device_paths:
+    for idx, path in enumerate(device_paths):
         run_benchmark(
             path,
             energies=energies,
@@ -1049,6 +1063,7 @@ if __name__ == "__main__":
             split_reflected=args.split_reflected,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
+            append=args.append or (args.csv_path is not None and idx > 0),
             rtol=args.rtol,
             restart=args.restart,
             maxiter=args.maxiter,
