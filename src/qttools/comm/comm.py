@@ -589,15 +589,17 @@ class _SubCommunicator:
             raise ValueError(f"Invalid backend: {backend}. Must be one of {_backends}.")
 
         if backend == "nccl":
-
+            synchronize_device()
             nccl.groupStart()
 
             self._nccl_comm.send(sendbuf, dest)
             self._nccl_comm.recv(recvbuf, source)
 
             nccl.groupEnd()
+            synchronize_device()
 
         elif backend == "device_mpi":
+            synchronize_device()
             self._mpi_comm.Sendrecv(
                 sendbuf=sendbuf,
                 dest=dest,
@@ -627,6 +629,7 @@ class _SubCommunicator:
                 output_module="cupy",
                 use_pinned_memory=True,
             )
+            synchronize_device()
 
     def group_start(
         self,
@@ -651,6 +654,9 @@ class _SubCommunicator:
                 "group_start and group_end must be called in pairs."
             )
         self._group_start_called = True
+
+        if backend in ("nccl", "device_mpi"):
+            synchronize_device()
 
         if backend == "nccl":
             nccl.groupStart()
@@ -692,6 +698,7 @@ class _SubCommunicator:
                 )
 
             nccl.groupEnd()
+            synchronize_device()
         else:
             if requests is None:
                 raise ValueError(
@@ -735,9 +742,12 @@ class _SubCommunicator:
             raise ValueError(f"Invalid backend: {backend}. Must be one of {_backends}.")
 
         if backend == "nccl":
+            synchronize_device()
             self._nccl_comm.send(buf, dest)
+            synchronize_device()
 
         elif backend == "device_mpi":
+            synchronize_device()
             self._mpi_comm.Send(
                 buf=buf,
                 dest=dest,
@@ -791,9 +801,12 @@ class _SubCommunicator:
             raise ValueError(f"Invalid backend: {backend}. Must be one of {_backends}.")
 
         if backend == "nccl":
+            synchronize_device()
             self._nccl_comm.recv(buf, source)
+            synchronize_device()
 
         elif backend == "device_mpi":
+            synchronize_device()
             self._mpi_comm.Recv(
                 buf=buf,
                 source=source,
@@ -815,6 +828,7 @@ class _SubCommunicator:
                 output_module="cupy",
                 use_pinned_memory=True,
             )
+            synchronize_device()
 
     def isend(
         self,

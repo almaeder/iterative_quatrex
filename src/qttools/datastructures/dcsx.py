@@ -263,21 +263,24 @@ class DCSX:
                     dtype=quantity.dtype,
                 )
 
+        # Prepare contiguous send buffers before group_start so device
+        # synchronization covers the GPU gather before communication starts.
+        send_buffers = {
+            rank: xp.ascontiguousarray(quantity[..., self.neighbour_indices[rank]])
+            for rank in range(comm.block.size)
+            if rank > my_rank and self.is_neighbour[my_rank, rank]
+        }
+
         # First communicate the col indices
         requests = []
-        send_buffers = []
         comm.block.group_start(comm.block._backend)
         for rank in range(comm.block.size):
             if rank == my_rank:
                 continue
 
             # Post a send
-            if rank > my_rank and self.is_neighbour[my_rank, rank]:
-                send_buffer = xp.ascontiguousarray(
-                    quantity[..., self.neighbour_indices[rank]]
-                )
-                send_buffers.append(send_buffer)
-                requests.append(comm.block.isend(buf=send_buffer, dest=rank))
+            if rank in send_buffers:
+                requests.append(comm.block.isend(buf=send_buffers[rank], dest=rank))
 
             # Post a receive
             if rank < my_rank and self.is_neighbour[my_rank, rank]:

@@ -30,9 +30,31 @@ from qttools.utils.mpi_utils import get_section_sizes
 profiler = Profiler()
 
 
-def _as_nccl_view(arr: NDArray) -> NDArray:
-    """Returns a contiguous NCCL-safe view (real view for complex arrays)."""
-    arr = xp.ascontiguousarray(arr)
+def _as_nccl_view(arr: NDArray, *, allow_copy: bool = True) -> NDArray:
+    """Returns a contiguous NCCL-safe view (real view for complex arrays).
+
+    Parameters
+    ----------
+    arr : NDArray
+        Input array.
+    allow_copy : bool, optional
+        If ``True`` (default), converts non-C-contiguous arrays via
+        ``xp.ascontiguousarray``. If ``False`` (for receive buffers that
+        must be written in place), raises ``ValueError`` when ``arr`` is
+        not C-contiguous.
+
+    Returns
+    -------
+    NDArray
+        C-contiguous view suitable for NCCL communication.
+
+    """
+    if not arr.flags.c_contiguous:
+        if not allow_copy:
+            raise ValueError(
+                "NCCL receive buffer must be C-contiguous for in-place receive."
+            )
+        arr = xp.ascontiguousarray(arr)
     if arr.dtype == xp.complex128:
         return arr.view(xp.float64)
     if arr.dtype == xp.complex64:
@@ -176,21 +198,30 @@ def _exchange_buffers(
         return
 
     # device_mpi / nccl: non-blocking grouped isend / irecv.
+    # Prepare contiguous send/recv views before group_start so device
+    # synchronization covers any send-buffer copies before communication starts.
     use_nccl_view = backend == "nccl"
-    requests = []
-    # Keep send buffers alive until group_end completes.
-    kept_sends: list[NDArray] = []
-    comm.group_start(backend)
-    for p in sorted(active_recvs):
-        rbuf = _as_nccl_view(active_recvs[p]) if use_nccl_view else active_recvs[p]
-        requests.append(comm.irecv(rbuf, source=p))
-    for p in sorted(active_sends):
-        sbuf = (
-            _as_nccl_view(active_sends[p])
+    prepared_recvs = {
+        p: (
+            _as_nccl_view(active_recvs[p], allow_copy=False)
+            if use_nccl_view
+            else active_recvs[p]
+        )
+        for p in sorted(active_recvs)
+    }
+    prepared_sends = {
+        p: (
+            _as_nccl_view(active_sends[p], allow_copy=True)
             if use_nccl_view
             else xp.ascontiguousarray(active_sends[p])
         )
-        kept_sends.append(sbuf)
+        for p in sorted(active_sends)
+    }
+    requests = []
+    comm.group_start(backend)
+    for p, rbuf in prepared_recvs.items():
+        requests.append(comm.irecv(rbuf, source=p))
+    for p, sbuf in prepared_sends.items():
         requests.append(comm.isend(sbuf, dest=p))
     comm.group_end(backend, requests)
 

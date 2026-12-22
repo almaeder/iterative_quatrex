@@ -313,3 +313,58 @@ def test_isend_and_irecv(
 
             expected = xp.ones((data_size), dtype=xp.float32)
             assert xp.allclose(expected, recvbuf)
+
+
+@pytest.mark.mpi(min_size=3)
+def test_grouped_isend_irecv_asymmetric_back_to_back(
+    backend: str,
+):
+    """Tests back-to-back grouped isend/irecv on an asymmetric peer graph.
+
+    Exercises immediate send-buffer deletion and fresh receive-buffer
+    allocations between consecutive groups (as in matrix redistribution),
+    ensuring ``group_end`` completes before buffers are freed or new device
+    allocations occur.
+    """
+    if backend == "host_mpi":
+        pytest.skip("Non-blocking receive is not implemented for the host_mpi backend.")
+
+    for test_comm in [comm.block, comm.stack, comm.global_]:
+        if test_comm.size < 3:
+            continue
+
+        r = test_comm.rank
+        sz = test_comm.size
+        # Asymmetric directed peer graph: each rank sends to (r + 1) and
+        # (r + 2) mod sz, and receives from (r - 1) and (r - 2) mod sz.
+        send_peers = [(r + 1) % sz, (r + 2) % sz]
+        recv_peers = [(r - 1) % sz, (r - 2) % sz]
+
+        received = []
+        for step, (n_elems, dtype) in enumerate(
+            [
+                (128, xp.int64),
+                (4096, xp.int32),
+                (4096, xp.float64),
+            ]
+        ):
+            send_bufs = {
+                p: xp.full(n_elems, r * 10 + step + 1, dtype=dtype) for p in send_peers
+            }
+            recv_bufs = {p: xp.empty(n_elems, dtype=dtype) for p in recv_peers}
+
+            requests = []
+            test_comm.group_start(test_comm._backend)
+            for p in recv_peers:
+                requests.append(test_comm.irecv(buf=recv_bufs[p], source=p))
+            for p in send_peers:
+                requests.append(test_comm.isend(buf=send_bufs[p], dest=p))
+            test_comm.group_end(test_comm._backend, requests)
+
+            del send_bufs
+            received.append((step, dtype, recv_bufs))
+
+        for step, dtype, recv_bufs in received:
+            for p, buf in recv_bufs.items():
+                expected = xp.full(buf.shape, p * 10 + step + 1, dtype=dtype)
+                assert xp.array_equal(buf, expected)
