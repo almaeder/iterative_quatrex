@@ -16,6 +16,103 @@ from qttools.datastructures.csx import CSX, symmetry_ops
 from qttools.datastructures.csx_routines import make_canonical_coo
 from qttools.utils.gpu_utils import free_mempool, get_host
 
+if xp.__name__ == "cupy":
+    from cupy.cuda import device as _cupy_device
+    from cupy_backends.cuda.libs import cusparse as _cusparse
+    from cupyx import cusparse as _cupyx_cusparse
+    from cupyx.cusparse import _dtype_to_IndexType
+
+
+def _csr_spmm_row_major_cupy(
+    row_ptr: NDArray,
+    col_ind: NDArray,
+    data: NDArray,
+    shape: tuple[int, int],
+    x_2d: NDArray,
+    out_2d: NDArray,
+) -> None:
+    """Computes `out_2d = A @ x_2d` directly on C-contiguous arrays via cuSPARSE.
+
+    Uses `CUSPARSE_ORDER_ROW` descriptors and `CUSPARSE_MM_ALG_DEFAULT`
+    (which dispatches to the coalesced row-major CSR SpMM kernel), avoiding
+    both `sum_duplicates()` and F-order copies/transposes.
+    """
+    m, k = shape
+    n = int(x_2d.shape[1])
+    if data.size == 0 or m == 0 or n == 0:
+        out_2d.fill(0)
+        return
+
+    out_dtype = out_2d.dtype
+    data_c = (
+        data
+        if (data.dtype == out_dtype and data.flags.c_contiguous)
+        else xp.ascontiguousarray(data, dtype=out_dtype)
+    )
+    x_c = (
+        x_2d
+        if (x_2d.dtype == out_dtype and x_2d.flags.c_contiguous)
+        else xp.ascontiguousarray(x_2d, dtype=out_dtype)
+    )
+    cuda_dtype = _cupyx_cusparse._dtype.to_cuda_dtype(out_dtype)
+    idx_base = _cusparse.CUSPARSE_INDEX_BASE_ZERO
+    op_n = _cusparse.CUSPARSE_OPERATION_NON_TRANSPOSE
+    alg = _cusparse.CUSPARSE_MM_ALG_DEFAULT
+
+    alpha = np.array(1, dtype=out_dtype)
+    beta = np.array(0, dtype=out_dtype)
+    handle = _cupy_device.get_cusparse_handle()
+
+    desc_a = _cusparse.createCsr(
+        m,
+        k,
+        int(data_c.size),
+        row_ptr.data.ptr,
+        col_ind.data.ptr,
+        data_c.data.ptr,
+        _dtype_to_IndexType(row_ptr.dtype),
+        _dtype_to_IndexType(col_ind.dtype),
+        idx_base,
+        cuda_dtype,
+    )
+    desc_b = _cusparse.createDnMat(
+        k, n, n, x_c.data.ptr, cuda_dtype, _cusparse.CUSPARSE_ORDER_ROW
+    )
+    desc_c = _cusparse.createDnMat(
+        m, n, n, out_2d.data.ptr, cuda_dtype, _cusparse.CUSPARSE_ORDER_ROW
+    )
+    try:
+        buff_size = _cusparse.spMM_bufferSize(
+            handle,
+            op_n,
+            op_n,
+            alpha.ctypes.data,
+            desc_a,
+            desc_b,
+            beta.ctypes.data,
+            desc_c,
+            cuda_dtype,
+            alg,
+        )
+        buff = xp.empty(buff_size, dtype=xp.int8)
+        _cusparse.spMM(
+            handle,
+            op_n,
+            op_n,
+            alpha.ctypes.data,
+            desc_a,
+            desc_b,
+            beta.ctypes.data,
+            desc_c,
+            cuda_dtype,
+            alg,
+            buff.data.ptr,
+        )
+    finally:
+        _cusparse.destroySpMat(desc_a)
+        _cusparse.destroyDnMat(desc_b)
+        _cusparse.destroyDnMat(desc_c)
+
 
 @dataclass(frozen=True)
 class _SymmetryExpandPlan:
@@ -1010,13 +1107,25 @@ class DCSX:
         if self.num_rows == 0:
             return out
 
+        use_cupy_row_major = xp.__name__ == "cupy" and other.ndim == 2
         for idx in np.ndindex(self.local_stack_shape):
-            _mat = sparse.csr_matrix(
-                (self.data[idx], plan.compact_col_ind, self._csx._row_ptr),
-                shape=(self.num_rows, plan.n_compact),
-                copy=False,
-            )
-            out[idx] = _mat.dot(x_compact)
+            if use_cupy_row_major:
+                _csr_spmm_row_major_cupy(
+                    self._csx._row_ptr,
+                    plan.compact_col_ind,
+                    self.data[idx],
+                    (self.num_rows, plan.n_compact),
+                    x_compact,
+                    out[idx],
+                )
+            else:
+                _mat = sparse.csr_matrix(
+                    (self.data[idx], plan.compact_col_ind, self._csx._row_ptr),
+                    shape=(self.num_rows, plan.n_compact),
+                    copy=False,
+                )
+                _mat._has_canonical_format = True
+                out[idx] = _mat.dot(x_compact)
 
         return out
 

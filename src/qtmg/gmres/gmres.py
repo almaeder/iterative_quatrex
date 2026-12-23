@@ -13,8 +13,10 @@ from qttools.datastructures.dcsx import DCSX
 from qttools.profiling import Profiler
 
 if sparse.__name__ == "cupyx.scipy.sparse":
+    from cupyx.scipy.linalg import solve_triangular
     from cupyx.scipy.sparse.linalg import LinearOperator
 else:
+    from scipy.linalg import solve_triangular
     from scipy.sparse.linalg import LinearOperator
 
 profiler = Profiler()
@@ -160,7 +162,12 @@ def _distributed_inner(
     a: NDArray, b: NDArray, comm: _SubCommunicator | None
 ) -> NDArray:
     """Computes ``a.conj().T @ b`` for (possibly row-distributed) 2D blocks."""
-    local = a.conj().T @ b
+    # Conjugate the smaller operand to avoid allocating a full copy of the
+    # Krylov basis `v_prev` (which can exceed 10+ GiB on large RHS blocks).
+    if xp.iscomplexobj(a) and a.shape[1] > b.shape[1]:
+        local = (b.conj().T @ a).conj().T
+    else:
+        local = a.conj().T @ b
     return _all_reduce_sum(local, comm)
 
 
@@ -192,14 +199,15 @@ def _distributed_tsqr(
     else:
         r_stacked = comm.all_gather_v(r_loc, axis=0)
 
+    qr_buf = xp.empty((k_total + p, p), dtype=r_stacked.dtype)
     if comm.rank == 0:
         q_global, r_global = xp.linalg.qr(r_stacked, mode="reduced")
-    else:
-        q_global = xp.empty((k_total, p), dtype=r_stacked.dtype)
-        r_global = xp.empty((p, p), dtype=r_stacked.dtype)
+        qr_buf[:k_total, :] = q_global
+        qr_buf[k_total:, :] = r_global
 
-    q_global = _bcast_array(q_global, comm, root=0)
-    r_global = _bcast_array(r_global, comm, root=0)
+    qr_buf = _bcast_array(qr_buf, comm, root=0)
+    q_global = qr_buf[:k_total, :]
+    r_global = qr_buf[k_total:, :]
 
     start = int(k_offsets[comm.rank])
     end = int(k_offsets[comm.rank + 1])
@@ -377,7 +385,16 @@ class BlockGMRES:
                 rhs_h = xp.zeros((v_cap * p, p), dtype=dtype)
                 rhs_h[:p, :] = r_qr
 
-                y = xp.zeros((p, p), dtype=dtype)
+                # Incremental block-QR factors of the block-Hessenberg matrix:
+                # Q^H H = [R; 0], g_rhs = Q^H rhs_h.
+                r_mat = xp.zeros(((v_cap - 1) * p, (v_cap - 1) * p), dtype=dtype)
+                g_rhs = xp.zeros((v_cap * p, p), dtype=dtype)
+                g_rhs[:p, :] = r_qr
+                q_factors: list[NDArray] = []
+                r_max_diag = 0.0
+                r_rank_deficient = False
+
+                y: NDArray | None = None
                 steps_done = 0
                 converged_inner = False
 
@@ -386,7 +403,7 @@ class BlockGMRES:
                         label=f"BlockGMRES: Iteration {j}", level="debug"
                     ):
                         if j + 1 >= v_cap:
-                            new_cap = min(m_restart + 1, v_cap * 2)
+                            new_cap = min(m_restart + 1, v_cap + 16)
                             new_v = xp.empty(
                                 (n_local, new_cap * p), dtype=dtype, order="F"
                             )
@@ -404,6 +421,16 @@ class BlockGMRES:
                             new_rhs_h = xp.zeros((new_cap * p, p), dtype=dtype)
                             new_rhs_h[:p, :] = rhs_h[:p, :]
                             rhs_h = new_rhs_h
+
+                            new_r = xp.zeros(
+                                ((new_cap - 1) * p, (new_cap - 1) * p), dtype=dtype
+                            )
+                            new_r[: j * p, : j * p] = r_mat[: j * p, : j * p]
+                            r_mat = new_r
+
+                            new_g = xp.zeros((new_cap * p, p), dtype=dtype)
+                            new_g[: (j + 1) * p, :] = g_rhs[: (j + 1) * p, :]
+                            g_rhs = new_g
 
                             v_cap = new_cap
 
@@ -442,11 +469,51 @@ class BlockGMRES:
                         with profiler.profile_range(
                             label="BlockGMRES: lstsq", level="debug"
                         ):
-                            h_sub = h_mat[: (j + 2) * p, : (j + 1) * p]
-                            rhs_sub = rhs_h[: (j + 2) * p, :]
-                            y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+                            if not r_rank_deficient:
+                                h_col_qr = h_mat[
+                                    : (j + 2) * p, j * p : (j + 1) * p
+                                ].copy()
+                                for i in range(j):
+                                    sl = slice(i * p, (i + 2) * p)
+                                    h_col_qr[sl, :] = q_factors[i] @ h_col_qr[sl, :]
 
-                        est_r_norms = xp.linalg.norm(rhs_sub - h_sub @ y, axis=0)
+                                q_j, r_j = xp.linalg.qr(
+                                    h_col_qr[j * p : (j + 2) * p, :], mode="complete"
+                                )
+                                q_j_h = q_j.conj().T
+                                q_factors.append(q_j_h)
+
+                                r_mat[: j * p, j * p : (j + 1) * p] = h_col_qr[
+                                    : j * p, :
+                                ]
+                                r_diag_blk = r_j[:p, :]
+                                r_mat[j * p : (j + 1) * p, j * p : (j + 1) * p] = (
+                                    r_diag_blk
+                                )
+                                g_rhs[j * p : (j + 2) * p, :] = (
+                                    q_j_h @ g_rhs[j * p : (j + 2) * p, :]
+                                )
+
+                                diag_abs = xp.abs(xp.diag(r_diag_blk))
+                                step_max = float(xp.max(diag_abs))
+                                if step_max > r_max_diag:
+                                    r_max_diag = step_max
+                                step_min = float(xp.min(diag_abs))
+                                if r_max_diag == 0.0 or step_min <= 1e-14 * r_max_diag:
+                                    r_rank_deficient = True
+
+                            if not r_rank_deficient:
+                                est_r_norms = xp.linalg.norm(
+                                    g_rhs[(j + 1) * p : (j + 2) * p, :], axis=0
+                                )
+                                y = None
+                            else:
+                                h_sub = h_mat[: (j + 2) * p, : (j + 1) * p]
+                                rhs_sub = rhs_h[: (j + 2) * p, :]
+                                y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+                                est_r_norms = xp.linalg.norm(
+                                    rhs_sub - h_sub @ y, axis=0
+                                )
 
                         if self.debug:
                             for col in range(p):
@@ -463,10 +530,18 @@ class BlockGMRES:
                             if callback_type == "pr_norm":
                                 callback(float(xp.linalg.norm(est_r_norms)))
                             else:
+                                if y is None:
+                                    y_cb = solve_triangular(
+                                        r_mat[: steps_done * p, : steps_done * p],
+                                        g_rhs[: steps_done * p, :],
+                                        lower=False,
+                                    )
+                                else:
+                                    y_cb = y
                                 x_tmp = _reconstruct_solution(
                                     x_chunk,
                                     v_basis[:, : steps_done * p],
-                                    y,
+                                    y_cb,
                                     m_op,
                                     self.precond_side,
                                 )
@@ -476,8 +551,25 @@ class BlockGMRES:
                             converged_inner = True
                             break
 
+                used_triangular = y is None
+                if used_triangular:
+                    with profiler.profile_range(
+                        label="BlockGMRES: lstsq", level="debug"
+                    ):
+                        y = solve_triangular(
+                            r_mat[: steps_done * p, : steps_done * p],
+                            g_rhs[: steps_done * p, :],
+                            lower=False,
+                        )
+                        if not _sync_bool(bool(xp.all(xp.isfinite(y))), active_comm):
+                            h_sub = h_mat[: (steps_done + 1) * p, : steps_done * p]
+                            rhs_sub = rhs_h[: (steps_done + 1) * p, :]
+                            y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+                            used_triangular = False
+
+                x_prev = x_chunk
                 x_chunk = _reconstruct_solution(
-                    x_chunk,
+                    x_prev,
                     v_basis[:, : steps_done * p],
                     y,
                     m_op,
@@ -492,6 +584,36 @@ class BlockGMRES:
                     if _sync_bool(bool(xp.all(r_check_norms <= tol)), active_comm):
                         info = 0
                         break
+                    if used_triangular:
+                        # An ill-conditioned R can amplify roundoff in solve_triangular
+                        # without truncating tiny singular values. Fall back once to
+                        # SVD-based lstsq on the same Krylov basis before restarting.
+                        with profiler.profile_range(
+                            label="BlockGMRES: lstsq", level="debug"
+                        ):
+                            h_sub = h_mat[: (steps_done + 1) * p, : steps_done * p]
+                            rhs_sub = rhs_h[: (steps_done + 1) * p, :]
+                            y_svd, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+                        x_svd = _reconstruct_solution(
+                            x_prev,
+                            v_basis[:, : steps_done * p],
+                            y_svd,
+                            m_op,
+                            self.precond_side,
+                        )
+                        r_svd = b_chunk - apply_a(x_svd)
+                        if self.precond_side == "left" and m_op is not None:
+                            r_svd = _apply_op(m_op, r_svd)
+                        r_svd_norms = _distributed_norm(r_svd, active_comm)
+                        if _sync_bool(bool(xp.all(r_svd_norms <= tol)), active_comm):
+                            x_chunk = x_svd
+                            info = 0
+                            break
+                        if _sync_bool(
+                            bool(xp.max(r_svd_norms) < xp.max(r_check_norms)),
+                            active_comm,
+                        ):
+                            x_chunk = x_svd
 
         return x_chunk, info, col_histories
 
