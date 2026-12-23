@@ -257,9 +257,131 @@ def test_invalid_arguments():
         BlockGMRES(restart=0)
     with pytest.raises(ValueError, match="chunk_size"):
         BlockGMRES(chunk_size=0)
+    with pytest.raises(ValueError, match="deflation_tol"):
+        BlockGMRES(deflation_tol=-1e-6)
     with pytest.raises(ValueError, match="Incompatible shapes"):
         BlockGMRES().solve(a, xp.ones((3, 2), dtype=xp.complex128))
     with pytest.raises(ValueError, match="x0 shape"):
         BlockGMRES().solve(a, b, x0=xp.ones((4, 1), dtype=xp.complex128))
     with pytest.raises(ValueError, match="callback_type"):
         BlockGMRES().solve(a, b, callback=lambda _: None, callback_type="invalid")
+
+
+def test_initial_deflation_and_imbalanced_scales():
+    """Initial rank-deficient and wildly scaled RHS columns deflate cleanly."""
+    a, _ = _chain_system(n=24, partitions=(3, 1, 1), overlap_hops=1)
+    rng = np.random.default_rng(11)
+    v1 = xp.asarray(rng.standard_normal(24) + 1j * rng.standard_normal(24))
+    v2 = xp.asarray(rng.standard_normal(24) + 1j * rng.standard_normal(24))
+    # Cols 0 & 1 are linearly dependent; col 2 is 1e-6 scaled; col 3 is zero.
+    b = xp.stack([v1, 3.5 * v1, 1e-6 * v2, xp.zeros_like(v1)], axis=1)
+
+    seen_widths: list[int] = []
+
+    def tracking_precond(x):
+        seen_widths.append(x.shape[1])
+        return x
+
+    x, info = gmres(
+        a,
+        b,
+        M=tracking_precond,
+        rtol=1e-10,
+        restart=15,
+        deflation_tol=1e-12,
+    )
+    assert info == 0
+    # Zero col locked out + duplicate col deflated -> all Arnoldi steps have width 2;
+    # the final right-preconditioned reconstruction applies M to the 3 non-zero RHS cols.
+    assert max(seen_widths[:-1]) == 2
+    assert seen_widths[-1] == 3
+    col_res = xp.linalg.norm(b - a @ x, axis=0)
+    col_b = xp.linalg.norm(b, axis=0)
+    assert float(col_res[0] / col_b[0]) <= 1e-9
+    assert float(col_res[1] / col_b[1]) <= 1e-9
+    assert float(col_res[2] / col_b[2]) <= 1e-9
+    assert float(col_res[3]) <= 1e-12
+
+
+def test_in_cycle_krylov_deflation_and_happy_breakdown():
+    """In-cycle invariant subspace triggers Krylov deflation (p_j shrinks and hits 0)."""
+    # Block-diagonal operator: top 2x2 has minimal polynomial degree 2,
+    # bottom 18x18 is a tridiagonal chain needing many iterations.
+    n = 20
+    diag = xp.full(n, 4.0 + 0.0j, dtype=xp.complex128)
+    diag[0] = 2.0 + 0.0j
+    diag[1] = 3.0 + 0.0j
+    off = xp.full(n - 1, -1.0 + 0.0j, dtype=xp.complex128)
+    off[0] = 0.0
+    off[1] = 0.0
+    a = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+
+    b = xp.zeros((n, 2), dtype=xp.complex128)
+    b[0, 0] = 1.0  # eigenvector -> 1-step invariant subspace
+    b[2:, 1] = xp.linspace(1.0, 2.0, n - 2)
+
+    seen_widths: list[int] = []
+
+    def tracking_precond(x):
+        seen_widths.append(x.shape[1])
+        return x
+
+    x, info = gmres(
+        a, b, M=tracking_precond, rtol=1e-10, restart=20, deflation_tol=1e-12
+    )
+    assert info == 0
+    xp.testing.assert_allclose(a @ x, b, atol=1e-9)
+    # First step has width 2, then eigenvector direction deflates to width 1.
+    assert seen_widths[0] == 2
+    assert 1 in seen_widths
+
+
+def test_converged_rhs_locking_across_restarts():
+    """Already-converged columns are dropped on subsequent restart cycles."""
+    n = 24
+    diag = xp.full(n, 3.0 + 0.0j, dtype=xp.complex128)
+    diag[0] = 5.0
+    off = xp.full(n - 1, -1.0 + 0.0j, dtype=xp.complex128)
+    off[0] = 0.0
+    a = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+
+    b = xp.zeros((n, 2), dtype=xp.complex128)
+    b[0, 0] = 1.0  # converges in 1 step
+    b[1:, 1] = xp.arange(1, n, dtype=xp.complex128)
+
+    seen_widths: list[int] = []
+
+    def tracking_precond(x):
+        seen_widths.append(x.shape[1])
+        return x
+
+    x, info = gmres(
+        a,
+        b,
+        M=tracking_precond,
+        rtol=1e-10,
+        restart=3,
+        maxiter=30,
+        deflation_tol=None,  # test locking independently of Krylov deflation
+    )
+    assert info == 0
+    xp.testing.assert_allclose(a @ x, b, atol=1e-8)
+    # Cycle 0 runs with width 2; later cycles lock out col 0 and run with width 1.
+    assert seen_widths[0] == 2
+    assert seen_widths[-1] == 1
+
+
+def test_multi_slab_krylov_basis():
+    """Multi-slab _KrylovBasis (>16 Arnoldi steps) matches exact solution."""
+    a, _ = _chain_system(n=40, partitions=(4, 1, 1), overlap_hops=1)
+    rng = np.random.default_rng(77)
+    b = xp.asarray(
+        rng.standard_normal((40, 2)) + 1j * rng.standard_normal((40, 2)),
+        dtype=xp.complex128,
+    )
+    # Unpreconditioned 40-node chain takes >16 steps -> crosses multiple slabs.
+    x, info, hist, col_res = gmres(a, b, rtol=1e-10, restart=35, maxiter=5, debug=True)
+    assert info == 0
+    assert len(hist[0]) > 17
+    xp.testing.assert_allclose(a @ x, b, atol=1e-8)
+    assert bool(xp.all(col_res <= 1e-8))

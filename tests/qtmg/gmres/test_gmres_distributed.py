@@ -333,3 +333,38 @@ def test_distributed_dcsx_and_low_rank_skip_allgather(monkeypatch):
     x_lr_gathered = comm.block.all_gather_v(x_lr_local, axis=0)
     a_full_dense = a_global.toarray().astype(xp.complex128) + obc_update.to_dense()
     xp.testing.assert_allclose(a_full_dense @ x_lr_gathered, b_global, atol=1e-8)
+
+
+def test_distributed_deflation_and_locking():
+    """Distributed Krylov deflation, column equilibration, and restart locking."""
+    _configure_block_comm(comm.size)
+    n = 28
+    start, end = _row_slice(n)
+
+    diag = xp.full(n, 3.5 + 0.0j, dtype=xp.complex128)
+    diag[0] = 5.0
+    off = xp.full(n - 1, -1.0 + 0.0j, dtype=xp.complex128)
+    off[0] = 0.0
+    a_global = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    a_local = DCSX.from_sparray(a_global[start:end, :], symmetry=None)
+
+    b_global = xp.zeros((n, 4), dtype=xp.complex128)
+    b_global[0, 0] = 1.0  # 1-step eigenvector
+    b_global[1:, 1] = xp.linspace(1.0, 2.0, n - 1)
+    b_global[:, 2] = 2.5 * b_global[:, 1]  # linearly dependent
+    b_global[1:, 3] = 1e-6 * xp.linspace(2.0, 1.0, n - 1)  # tiny scale
+
+    x_local, info = gmres(
+        a_local,
+        b_global[start:end, :],
+        rtol=1e-10,
+        restart=4,
+        maxiter=30,
+        deflation_tol=1e-12,
+        comm=comm.block,
+    )
+    assert info == 0
+    x_gathered = comm.block.all_gather_v(x_local, axis=0)
+    col_res = xp.linalg.norm(b_global - a_global @ x_gathered, axis=0)
+    col_b = xp.linalg.norm(b_global, axis=0)
+    assert bool(xp.all(col_res / col_b <= 1e-9))

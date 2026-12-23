@@ -122,11 +122,32 @@ def _bcast_array(arr: NDArray, comm: _SubCommunicator, root: int = 0) -> NDArray
 
 def _sync_bool(flag: bool, comm: _SubCommunicator | None) -> bool:
     """Broadcasts rank 0's boolean decision so all ranks branch identically."""
+    return bool(_sync_int(1 if flag else 0, comm))
+
+
+def _sync_bool_mask(mask: np.ndarray, comm: _SubCommunicator | None) -> np.ndarray:
+    """Broadcasts rank 0's 1D boolean mask so all ranks select the same columns."""
     if comm is None or comm.size == 1:
-        return flag
-    buf = xp.array([1 if flag else 0], dtype=xp.int32)
+        return mask
+    buf = xp.asarray(mask.astype(np.int32, copy=False))
     comm.bcast(buf, root=0)
-    return bool(int(buf[0]))
+    return _to_host_1d(buf).astype(bool)
+
+
+def _sync_int(value: int, comm: _SubCommunicator | None) -> int:
+    """Broadcasts rank 0's integer value so all ranks branch identically."""
+    if comm is None or comm.size == 1:
+        return int(value)
+    buf = xp.array([int(value)], dtype=xp.int64)
+    comm.bcast(buf, root=0)
+    return int(buf[0])
+
+
+def _to_host_1d(arr: NDArray) -> np.ndarray:
+    """Transfers a 1D backend array to a host NumPy array in a single sync."""
+    if xp.__name__ == "cupy":
+        return arr.get()
+    return np.asarray(arr)
 
 
 def _all_gather_rows(
@@ -171,26 +192,82 @@ def _distributed_inner(
     return _all_reduce_sum(local, comm)
 
 
-def _distributed_tsqr(
+def _distributed_tsqr_deflate(
     w: NDArray,
     comm: _SubCommunicator | None,
     row_counts: np.ndarray | None,
+    deflation_tol: float | None = None,
+    h_top: NDArray | None = None,
 ) -> tuple[NDArray, NDArray]:
-    """Computes a reduced QR factorization of a row-distributed tall-skinny block."""
+    """Computes a reduced QR factorization of a row-distributed block with optional SVD deflation.
+
+    When `deflation_tol` is positive, an SVD of the small `(k, p_in)` upper
+    triangular TSQR factor is performed (on rank 0 in distributed mode) to drop
+    singular values below `deflation_tol * ref_scale`. If `h_top` (the CGS2
+    projection block `H_{0..j, j}`) is provided, `ref_scale` is the maximum
+    pre-orthogonalization column norm `max_c ||[h_top; r_global][:, c]||_2`,
+    which cleanly detects exact/happy breakdowns (`p_out == 0`). Otherwise,
+    `ref_scale` is the largest singular value of `r_global`.
+
+    Returns
+    -------
+    v_next : NDArray
+        Orthonormal basis block of shape `(n_local, p_out)`.
+    h_sub : NDArray
+        Subdiagonal / initial factor of shape `(p_out, p_in)` such that
+        `v_next @ h_sub ≈ w` up to `deflation_tol * ref_scale`.
+    """
+    n_local, p_in = w.shape
+    if p_in == 0:
+        return (
+            xp.empty((n_local, 0), dtype=w.dtype, order="F"),
+            xp.empty((0, 0), dtype=w.dtype),
+        )
+
+    use_deflation = deflation_tol is not None and deflation_tol > 0.0
+
+    def _svd_deflate(
+        r_mat: NDArray,
+    ) -> tuple[NDArray, NDArray, int]:
+        u, s, vh = xp.linalg.svd(r_mat, full_matrices=False)
+        if h_top is not None:
+            col_sq = xp.sum(xp.abs(r_mat) ** 2, axis=0)
+            if h_top.shape[0] > 0:
+                col_sq = col_sq + xp.sum(xp.abs(h_top) ** 2, axis=0)
+            ref_scale = float(xp.sqrt(xp.max(col_sq)))
+        else:
+            ref_scale = float(s[0]) if s.size > 0 else 0.0
+
+        if ref_scale == 0.0 or s.size == 0:
+            p_out = 0
+        else:
+            p_out = int(xp.sum(s > deflation_tol * ref_scale))
+        u_kept = u[:, :p_out]
+        h_sub = s[:p_out, None] * vh[:p_out, :]
+        return u_kept, h_sub, p_out
+
     if comm is None or comm.size == 1:
-        return xp.linalg.qr(w, mode="reduced")
+        q_loc, r_global = xp.linalg.qr(w, mode="reduced")
+        if not use_deflation:
+            return q_loc, r_global
+        u_kept, h_sub, p_out = _svd_deflate(r_global)
+        if p_out == 0:
+            return (
+                xp.empty((n_local, 0), dtype=w.dtype, order="F"),
+                xp.empty((0, p_in), dtype=w.dtype),
+            )
+        return q_loc @ u_kept, h_sub
 
     q_loc, r_loc = xp.linalg.qr(w, mode="reduced")
-    p = w.shape[1]
 
     assert row_counts is not None
-    k_counts = np.minimum(row_counts, p)
+    k_counts = np.minimum(row_counts, p_in)
     k_offsets = np.cumsum(np.concatenate(([0], k_counts)))
     k_total = int(k_offsets[-1])
 
-    if np.all(k_counts == p):
+    if np.all(k_counts == p_in):
         send = xp.ascontiguousarray(r_loc)
-        r_stacked = xp.empty((comm.size * p, p), dtype=send.dtype)
+        r_stacked = xp.empty((comm.size * p_in, p_in), dtype=send.dtype)
         if xp.iscomplexobj(send):
             real_dtype = xp.real(xp.empty(0, dtype=send.dtype)).dtype
             comm.all_gather(send.view(real_dtype), r_stacked.view(real_dtype))
@@ -199,26 +276,131 @@ def _distributed_tsqr(
     else:
         r_stacked = comm.all_gather_v(r_loc, axis=0)
 
-    qr_buf = xp.empty((k_total + p, p), dtype=r_stacked.dtype)
-    if comm.rank == 0:
-        q_global, r_global = xp.linalg.qr(r_stacked, mode="reduced")
-        qr_buf[:k_total, :] = q_global
-        qr_buf[k_total:, :] = r_global
-
-    qr_buf = _bcast_array(qr_buf, comm, root=0)
-    q_global = qr_buf[:k_total, :]
-    r_global = qr_buf[k_total:, :]
-
     start = int(k_offsets[comm.rank])
     end = int(k_offsets[comm.rank + 1])
-    q = q_loc @ q_global[start:end, :]
-    return q, r_global
+
+    if not use_deflation:
+        k_out = min(k_total, p_in)
+        qr_buf = xp.empty((k_total + p_in, k_out), dtype=r_stacked.dtype)
+        if comm.rank == 0:
+            q_global, r_global = xp.linalg.qr(r_stacked, mode="reduced")
+            qr_buf[:k_total, :] = q_global
+            qr_buf[k_total:, :] = r_global.T
+        qr_buf = _bcast_array(qr_buf, comm, root=0)
+        q_global = qr_buf[:k_total, :]
+        r_global = qr_buf[k_total:, :].T.copy()
+        return q_loc @ q_global[start:end, :], r_global
+
+    p_out = 0
+    q_rot_root: NDArray | None = None
+    h_sub_root: NDArray | None = None
+    if comm.rank == 0:
+        q_global, r_global = xp.linalg.qr(r_stacked, mode="reduced")
+        u_kept, h_sub_root, p_out = _svd_deflate(r_global)
+        if p_out > 0:
+            q_rot_root = q_global @ u_kept
+
+    p_out = _sync_int(p_out, comm)
+    if p_out == 0:
+        return (
+            xp.empty((n_local, 0), dtype=w.dtype, order="F"),
+            xp.empty((0, p_in), dtype=w.dtype),
+        )
+
+    bcast_buf = xp.empty((k_total + p_in, p_out), dtype=r_stacked.dtype)
+    if comm.rank == 0:
+        assert q_rot_root is not None and h_sub_root is not None
+        bcast_buf[:k_total, :] = q_rot_root
+        bcast_buf[k_total:, :] = h_sub_root.T
+    bcast_buf = _bcast_array(bcast_buf, comm, root=0)
+    q_rot = bcast_buf[:k_total, :]
+    h_sub = bcast_buf[k_total:, :].T.copy()
+    return q_loc @ q_rot[start:end, :], h_sub
+
+
+class _KrylovBasis:
+    """Slabbed Fortran-ordered Krylov basis avoiding reallocation copies."""
+
+    def __init__(
+        self,
+        n_local: int,
+        dtype: Any,
+        slab_cols: int,
+        max_cols: int,
+    ) -> None:
+        self.n_local = n_local
+        self.dtype = dtype
+        self.slab_cols = max(1, int(slab_cols))
+        self.max_cols = max(1, int(max_cols))
+        self.slabs: list[NDArray] = []
+        self.used: list[int] = []
+        self.total_cols = 0
+
+    def append(self, block: NDArray) -> NDArray:
+        """Appends `block` of shape `(n_local, p)` and returns its contiguous view."""
+        p = block.shape[1]
+        if p == 0:
+            return block
+        if not self.slabs or self.used[-1] + p > self.slabs[-1].shape[1]:
+            rem = max(p, self.max_cols - self.total_cols)
+            cap = max(p, min(self.slab_cols, rem))
+            self.slabs.append(
+                xp.empty((self.n_local, cap), dtype=self.dtype, order="F")
+            )
+            self.used.append(0)
+        u = self.used[-1]
+        view = self.slabs[-1][:, u : u + p]
+        view[:] = block
+        self.used[-1] = u + p
+        self.total_cols += p
+        return view
+
+    def inner(self, w: NDArray, comm: _SubCommunicator | None) -> NDArray:
+        """Computes `V^H @ w` across all stored slabs with a single all-reduce."""
+        p = w.shape[1]
+        local = xp.empty((self.total_cols, p), dtype=self.dtype)
+        offset = 0
+        for slab, u in zip(self.slabs, self.used):
+            if u == 0:
+                continue
+            v_s = slab[:, :u]
+            if xp.iscomplexobj(v_s) and u > p:
+                local[offset : offset + u, :] = (w.conj().T @ v_s).conj().T
+            else:
+                local[offset : offset + u, :] = v_s.conj().T @ w
+            offset += u
+        return _all_reduce_sum(local, comm)
+
+    def subtract_linear_comb(self, w: NDArray, coeffs: NDArray) -> NDArray:
+        """Returns `w - V @ coeffs` accumulated across slabs."""
+        offset = 0
+        for slab, u in zip(self.slabs, self.used):
+            if u == 0:
+                continue
+            w = w - slab[:, :u] @ coeffs[offset : offset + u, :]
+            offset += u
+        return w
+
+    def linear_comb(self, y: NDArray) -> NDArray:
+        """Computes `V[:, :y.shape[0]] @ y` across slabs."""
+        k_cols = y.shape[0]
+        p = y.shape[1]
+        out = xp.zeros((self.n_local, p), dtype=self.dtype)
+        offset = 0
+        for slab, u in zip(self.slabs, self.used):
+            if offset >= k_cols:
+                break
+            take = min(u, k_cols - offset)
+            if take > 0:
+                out += slab[:, :take] @ y[offset : offset + take, :]
+                offset += take
+        return out
 
 
 @profiler.profile(label="BlockGMRES: reconstruct", level="debug")
 def _reconstruct_solution(
     x0: NDArray,
-    v_flat: NDArray,
+    v_basis: _KrylovBasis,
     y: NDArray,
     preconditioner: Any,
     precond_side: str,
@@ -228,23 +410,23 @@ def _reconstruct_solution(
     Parameters
     ----------
     x0 : NDArray
-        Current outer-cycle iterate of shape ``(n, p)``.
-    v_flat : NDArray
-        Orthonormal Krylov basis columns of shape ``(n, k * p)``.
+        Current outer-cycle iterate of shape `(n, p)`.
+    v_basis : _KrylovBasis
+        Orthonormal Krylov basis storing at least `y.shape[0]` columns.
     y : NDArray
-        Least-squares coefficients of shape ``(k * p, p)``.
+        Least-squares coefficients of shape `(k_cols, p)`.
     preconditioner : Any
-        Preconditioner operator or ``None``.
+        Preconditioner operator or `None`.
     precond_side : str
-        Either ``"right"`` or ``"left"``.
+        Either `"right"` or `"left"`.
 
     Returns
     -------
     NDArray
-        Updated solution block of shape ``(n, p)``.
+        Updated solution block of shape `(n, p)`.
 
     """
-    update = v_flat @ y
+    update = v_basis.linear_comb(y)
     if precond_side == "right" and preconditioner is not None:
         update = _apply_op(preconditioner, update)
     return x0 + update
@@ -285,15 +467,25 @@ class BlockGMRES:
         ``None``, all columns are solved together (capped at ``n``).
         Default is ``None``.
     debug : bool, optional
-        If ``True``, :meth:`solve` also returns per-column residual
-        histories and final per-column residual norms. Default is
-        ``False``.
+        If `True`, `solve` also returns per-column residual histories
+        and final per-column residual norms. Default is `False`.
     comm : _SubCommunicator, optional
         Subcommunicator for row-distributed solves. When provided with
-        ``comm.size > 1``, ``A`` is expected to have local shape
-        ``(n_local, n_global)`` (full matrix, row-split across ranks)
-        and ``b`` / ``x0`` / ``X`` have local shape ``(n_local,)`` or
-        ``(n_local, m)``. Default is ``None`` (serial solve).
+        `comm.size > 1`, `A` is expected to have local shape
+        `(n_local, n_global)` (full matrix, row-split across ranks)
+        and `b` / `x0` / `X` have local shape `(n_local,)` or
+        `(n_local, m)`. Default is `None` (serial solve).
+    deflation_tol : float or None, optional
+        Relative singular-value threshold for Krylov-subspace deflation
+        (applied to both the initial residual block and each Block
+        Arnoldi step). Singular values below `deflation_tol * ref_scale`
+        are dropped, dynamically shrinking the active block width to
+        prevent breakdown and keep the incremental block-QR factor
+        well-conditioned. Pass `None` or `0.0` to disable deflation.
+        Default is `1e-12`.
+    verbose : bool, optional
+        If `True`, prints the maximum estimated residual norm at each
+        inner iteration on rank 0. Default is `False`.
 
     """
 
@@ -307,6 +499,8 @@ class BlockGMRES:
         chunk_size: int | None = None,
         debug: bool = False,
         comm: _SubCommunicator | None = None,
+        deflation_tol: float | None = 1e-12,
+        verbose: bool = False,
     ) -> None:
         if rtol < 0.0:
             raise ValueError("rtol must be non-negative.")
@@ -320,6 +514,8 @@ class BlockGMRES:
             raise ValueError("precond_side must be 'right' or 'left'.")
         if chunk_size is not None and chunk_size < 1:
             raise ValueError("chunk_size must be at least 1.")
+        if deflation_tol is not None and deflation_tol < 0.0:
+            raise ValueError("deflation_tol must be non-negative or None.")
 
         self.rtol = float(rtol)
         self.atol = float(atol)
@@ -329,6 +525,8 @@ class BlockGMRES:
         self.chunk_size = chunk_size
         self.debug = bool(debug)
         self.comm = comm
+        self.deflation_tol = None if deflation_tol is None else float(deflation_tol)
+        self.verbose = bool(verbose)
 
     def _solve_chunk(
         self,
@@ -344,6 +542,7 @@ class BlockGMRES:
         """Solves a single block of right-hand side columns."""
         n_local, p = b_chunk.shape
         dtype = x_chunk.dtype
+        real_dtype = xp.real(xp.empty(0, dtype=dtype)).dtype
         m_restart = self.restart
         active_comm = (
             self.comm if self.comm is not None and self.comm.size > 1 else None
@@ -358,262 +557,311 @@ class BlockGMRES:
         tol = xp.maximum(self.rtol * ref_norms, self.atol)
 
         col_histories: list[list[float]] = [[] for _ in range(p)]
+        active_cols = np.arange(p, dtype=np.int64)
 
         info = max_cycles
         for cycle in range(max_cycles):
             with profiler.profile_range(label="BlockGMRES: cycle", level="debug"):
-                r = b_chunk - apply_a(x_chunk)
+                all_active = len(active_cols) == p
+                b_act = b_chunk if all_active else b_chunk[:, active_cols]
+                x_act = x_chunk if all_active else x_chunk[:, active_cols]
+                tol_act = tol if all_active else tol[active_cols]
+
+                r = b_act - apply_a(x_act)
                 if self.precond_side == "left" and m_op is not None:
                     r = _apply_op(m_op, r)
 
                 r_norms = _distributed_norm(r, active_comm)
                 if cycle == 0 and self.debug:
+                    host_r_norms = _to_host_1d(r_norms)
                     for col in range(p):
-                        col_histories[col].append(float(r_norms[col]))
+                        col_histories[col].append(float(host_r_norms[col]))
 
-                if _sync_bool(bool(xp.all(r_norms <= tol)), active_comm):
+                # Lock already-converged RHS columns across outer cycles.
+                unconverged_mask = _sync_bool_mask(
+                    _to_host_1d(r_norms > tol_act).astype(bool), active_comm
+                )
+                if not np.any(unconverged_mask):
+                    info = 0
+                    break
+                if not np.all(unconverged_mask):
+                    active_cols = active_cols[unconverged_mask]
+                    all_active = len(active_cols) == p
+                    r = r[:, unconverged_mask]
+                    r_norms = r_norms[unconverged_mask]
+                    b_act = b_act[:, unconverged_mask]
+                    x_act = x_act[:, unconverged_mask]
+                    tol_act = tol_act[unconverged_mask]
+
+                p_act = len(active_cols)
+
+                # Equilibrate active RHS columns so deflation and QR are scale-invariant.
+                col_scale = xp.where(r_norms > 0.0, r_norms, xp.ones_like(r_norms))
+                r_scaled = r / col_scale[None, :]
+                tol_scaled = tol_act / col_scale
+
+                v_0, g_0 = _distributed_tsqr_deflate(
+                    r_scaled,
+                    active_comm,
+                    row_counts,
+                    deflation_tol=self.deflation_tol,
+                )
+                p_0 = v_0.shape[1]
+                if p_0 == 0:
                     info = 0
                     break
 
-                q0, r_qr = _distributed_tsqr(r, active_comm, row_counts)
+                max_basis_cols = (m_restart + 1) * p_0
+                slab_cols = min(max_basis_cols, 16 * p_0)
+                v_basis = _KrylovBasis(
+                    n_local, dtype, slab_cols=slab_cols, max_cols=max_basis_cols
+                )
+                v_curr = v_basis.append(v_0)
 
-                v_cap = min(m_restart + 1, 16)
-                v_basis = xp.empty((n_local, v_cap * p), dtype=dtype, order="F")
-                v_basis[:, :p] = q0
+                h_cap = max(2 * p_0, min(max_basis_cols, 16 * p_0))
+                h_mat = xp.zeros((h_cap, h_cap), dtype=dtype)
+                rhs_h = xp.zeros((h_cap, p_act), dtype=dtype)
+                rhs_h[:p_0, :] = g_0
 
-                h_mat = xp.zeros((v_cap * p, (v_cap - 1) * p), dtype=dtype)
-                rhs_h = xp.zeros((v_cap * p, p), dtype=dtype)
-                rhs_h[:p, :] = r_qr
-
-                # Incremental block-QR factors of the block-Hessenberg matrix:
+                # Incremental variable-block QR factors of the block-Hessenberg matrix:
                 # Q^H H = [R; 0], g_rhs = Q^H rhs_h.
-                r_mat = xp.zeros(((v_cap - 1) * p, (v_cap - 1) * p), dtype=dtype)
-                g_rhs = xp.zeros((v_cap * p, p), dtype=dtype)
-                g_rhs[:p, :] = r_qr
+                r_mat = xp.zeros((h_cap, h_cap), dtype=dtype)
+                g_rhs = xp.zeros((h_cap, p_act), dtype=dtype)
+                g_rhs[:p_0, :] = g_0
                 q_factors: list[NDArray] = []
-                r_max_diag = 0.0
-                r_rank_deficient = False
+                col_offsets: list[int] = [0, p_0]
 
-                y: NDArray | None = None
-                steps_done = 0
+                k_cols = 0
                 converged_inner = False
 
                 for j in range(m_restart):
                     with profiler.profile_range(
                         label=f"BlockGMRES: Iteration {j}", level="debug"
                     ):
-                        if j + 1 >= v_cap:
-                            new_cap = min(m_restart + 1, v_cap + 16)
-                            new_v = xp.empty(
-                                (n_local, new_cap * p), dtype=dtype, order="F"
-                            )
-                            new_v[:, : (j + 1) * p] = v_basis[:, : (j + 1) * p]
-                            v_basis = new_v
+                        offset_j = col_offsets[j]
+                        p_j = v_curr.shape[1]
+                        k_cols = offset_j + p_j
 
-                            new_h = xp.zeros(
-                                (new_cap * p, (new_cap - 1) * p), dtype=dtype
+                        if k_cols + p_j > h_cap:
+                            new_cap = min(
+                                max_basis_cols, max(h_cap + 16 * p_0, k_cols + p_j)
                             )
-                            new_h[: (j + 1) * p, : j * p] = h_mat[
-                                : (j + 1) * p, : j * p
-                            ]
+                            new_h = xp.zeros((new_cap, new_cap), dtype=dtype)
+                            new_h[:k_cols, :offset_j] = h_mat[:k_cols, :offset_j]
                             h_mat = new_h
 
-                            new_rhs_h = xp.zeros((new_cap * p, p), dtype=dtype)
-                            new_rhs_h[:p, :] = rhs_h[:p, :]
+                            new_rhs_h = xp.zeros((new_cap, p_act), dtype=dtype)
+                            new_rhs_h[:p_0, :] = rhs_h[:p_0, :]
                             rhs_h = new_rhs_h
 
-                            new_r = xp.zeros(
-                                ((new_cap - 1) * p, (new_cap - 1) * p), dtype=dtype
-                            )
-                            new_r[: j * p, : j * p] = r_mat[: j * p, : j * p]
+                            new_r = xp.zeros((new_cap, new_cap), dtype=dtype)
+                            new_r[:offset_j, :offset_j] = r_mat[:offset_j, :offset_j]
                             r_mat = new_r
 
-                            new_g = xp.zeros((new_cap * p, p), dtype=dtype)
-                            new_g[: (j + 1) * p, :] = g_rhs[: (j + 1) * p, :]
+                            new_g = xp.zeros((new_cap, p_act), dtype=dtype)
+                            new_g[:k_cols, :] = g_rhs[:k_cols, :]
                             g_rhs = new_g
 
-                            v_cap = new_cap
-
-                        steps_done = j + 1
-                        v_j = v_basis[:, j * p : (j + 1) * p]
+                            h_cap = new_cap
 
                         with profiler.profile_range(
                             label="BlockGMRES: apply_op", level="debug"
                         ):
                             if self.precond_side == "right" and m_op is not None:
-                                w = apply_a(_apply_op(m_op, v_j))
+                                w = apply_a(_apply_op(m_op, v_curr))
                             elif self.precond_side == "left" and m_op is not None:
-                                w = _apply_op(m_op, apply_a(v_j))
+                                w = _apply_op(m_op, apply_a(v_curr))
                             else:
-                                w = apply_a(v_j)
+                                w = apply_a(v_curr)
 
                         # Block Classical Gram-Schmidt with reorthogonalization (CGS2):
-                        # batches all projections per pass into a single all-reduce.
+                        # batches all slab projections per pass into a single all-reduce.
                         with profiler.profile_range(
                             label="BlockGMRES: orthogonalize", level="debug"
                         ):
-                            v_prev = v_basis[:, : (j + 1) * p]
                             for _ in range(2):
-                                h_col = _distributed_inner(v_prev, w, active_comm)
-                                h_mat[: (j + 1) * p, j * p : (j + 1) * p] += h_col
-                                w = w - v_prev @ h_col
+                                h_col = v_basis.inner(w, active_comm)
+                                h_mat[:k_cols, offset_j:k_cols] += h_col
+                                w = v_basis.subtract_linear_comb(w, h_col)
 
-                            q_next, h_next = _distributed_tsqr(
-                                w, active_comm, row_counts
+                            v_next, h_next = _distributed_tsqr_deflate(
+                                w,
+                                active_comm,
+                                row_counts,
+                                deflation_tol=self.deflation_tol,
+                                h_top=h_mat[:k_cols, offset_j:k_cols],
                             )
-                            h_mat[(j + 1) * p : (j + 2) * p, j * p : (j + 1) * p] = (
-                                h_next
-                            )
-                            v_basis[:, (j + 1) * p : (j + 2) * p] = q_next
+                            p_next = v_next.shape[1]
+                            k_rows = k_cols + p_next
+                            if p_next > 0:
+                                h_mat[k_cols:k_rows, offset_j:k_cols] = h_next
+                                v_next_view = v_basis.append(v_next)
+                            else:
+                                v_next_view = v_next
+                            col_offsets.append(k_rows)
 
                         with profiler.profile_range(
                             label="BlockGMRES: lstsq", level="debug"
                         ):
-                            if not r_rank_deficient:
-                                h_col_qr = h_mat[
-                                    : (j + 2) * p, j * p : (j + 1) * p
-                                ].copy()
-                                for i in range(j):
-                                    sl = slice(i * p, (i + 2) * p)
-                                    h_col_qr[sl, :] = q_factors[i] @ h_col_qr[sl, :]
-
-                                q_j, r_j = xp.linalg.qr(
-                                    h_col_qr[j * p : (j + 2) * p, :], mode="complete"
-                                )
-                                q_j_h = q_j.conj().T
-                                q_factors.append(q_j_h)
-
-                                r_mat[: j * p, j * p : (j + 1) * p] = h_col_qr[
-                                    : j * p, :
-                                ]
-                                r_diag_blk = r_j[:p, :]
-                                r_mat[j * p : (j + 1) * p, j * p : (j + 1) * p] = (
-                                    r_diag_blk
-                                )
-                                g_rhs[j * p : (j + 2) * p, :] = (
-                                    q_j_h @ g_rhs[j * p : (j + 2) * p, :]
+                            h_col_qr = h_mat[:k_rows, offset_j:k_cols].copy()
+                            for i in range(j):
+                                s_i = col_offsets[i]
+                                e_i = col_offsets[i + 2]
+                                h_col_qr[s_i:e_i, :] = (
+                                    q_factors[i] @ h_col_qr[s_i:e_i, :]
                                 )
 
-                                diag_abs = xp.abs(xp.diag(r_diag_blk))
-                                step_max = float(xp.max(diag_abs))
-                                if step_max > r_max_diag:
-                                    r_max_diag = step_max
-                                step_min = float(xp.min(diag_abs))
-                                if r_max_diag == 0.0 or step_min <= 1e-14 * r_max_diag:
-                                    r_rank_deficient = True
+                            q_j, r_j = xp.linalg.qr(
+                                h_col_qr[offset_j:k_rows, :], mode="complete"
+                            )
+                            q_j_h = q_j.conj().T
+                            q_factors.append(q_j_h)
 
-                            if not r_rank_deficient:
+                            r_mat[:offset_j, offset_j:k_cols] = h_col_qr[:offset_j, :]
+                            r_mat[offset_j:k_cols, offset_j:k_cols] = r_j[:p_j, :]
+                            g_rhs[offset_j:k_rows, :] = (
+                                q_j_h @ g_rhs[offset_j:k_rows, :]
+                            )
+
+                            if p_next > 0:
                                 est_r_norms = xp.linalg.norm(
-                                    g_rhs[(j + 1) * p : (j + 2) * p, :], axis=0
+                                    g_rhs[k_cols:k_rows, :], axis=0
                                 )
-                                y = None
                             else:
-                                h_sub = h_mat[: (j + 2) * p, : (j + 1) * p]
-                                rhs_sub = rhs_h[: (j + 2) * p, :]
-                                y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
-                                est_r_norms = xp.linalg.norm(
-                                    rhs_sub - h_sub @ y, axis=0
-                                )
+                                est_r_norms = xp.zeros(p_act, dtype=real_dtype)
+
+                        if (
+                            self.debug
+                            or (self.verbose and is_root)
+                            or (callback is not None and callback_type == "pr_norm")
+                        ):
+                            est_r_unscaled = est_r_norms * col_scale
+                        else:
+                            est_r_unscaled = None
 
                         if self.debug:
-                            for col in range(p):
-                                col_histories[col].append(float(est_r_norms[col]))
+                            assert est_r_unscaled is not None
+                            host_est = _to_host_1d(est_r_unscaled)
+                            for idx, col in enumerate(active_cols):
+                                col_histories[int(col)].append(float(host_est[idx]))
 
-                        if is_root:
-                            max_est_r_norm = float(xp.max(est_r_norms))
+                        if self.verbose and is_root:
+                            assert est_r_unscaled is not None
+                            max_est_r_norm = float(xp.max(est_r_unscaled))
                             print(
-                                f"Cycle {cycle}, Iteration {j}: Maximum estimated residual norm: {max_est_r_norm:.3e}",
+                                f"Cycle {cycle}, Iteration {j} (p={p_j}->{p_next}): "
+                                f"Maximum estimated residual norm: {max_est_r_norm:.3e}",
                                 flush=True,
                             )
 
                         if callback is not None:
                             if callback_type == "pr_norm":
-                                callback(float(xp.linalg.norm(est_r_norms)))
+                                assert est_r_unscaled is not None
+                                callback(float(xp.linalg.norm(est_r_unscaled)))
                             else:
-                                if y is None:
-                                    y_cb = solve_triangular(
-                                        r_mat[: steps_done * p, : steps_done * p],
-                                        g_rhs[: steps_done * p, :],
+                                y_cb = (
+                                    solve_triangular(
+                                        r_mat[:k_cols, :k_cols],
+                                        g_rhs[:k_cols, :],
                                         lower=False,
                                     )
-                                else:
-                                    y_cb = y
-                                x_tmp = _reconstruct_solution(
-                                    x_chunk,
-                                    v_basis[:, : steps_done * p],
+                                    * col_scale[None, :]
+                                )
+                                x_act_tmp = _reconstruct_solution(
+                                    x_act,
+                                    v_basis,
                                     y_cb,
                                     m_op,
                                     self.precond_side,
                                 )
+                                if all_active:
+                                    x_tmp = x_act_tmp
+                                else:
+                                    x_tmp = x_chunk.copy()
+                                    x_tmp[:, active_cols] = x_act_tmp
                                 callback(x_tmp[:, 0] if p == 1 else x_tmp)
 
-                        if _sync_bool(bool(xp.all(est_r_norms <= tol)), active_comm):
+                        if p_next == 0 or _sync_bool(
+                            bool(xp.all(est_r_norms <= tol_scaled)), active_comm
+                        ):
                             converged_inner = True
                             break
 
-                used_triangular = y is None
-                if used_triangular:
-                    with profiler.profile_range(
-                        label="BlockGMRES: lstsq", level="debug"
-                    ):
-                        y = solve_triangular(
-                            r_mat[: steps_done * p, : steps_done * p],
-                            g_rhs[: steps_done * p, :],
-                            lower=False,
-                        )
-                        if not _sync_bool(bool(xp.all(xp.isfinite(y))), active_comm):
-                            h_sub = h_mat[: (steps_done + 1) * p, : steps_done * p]
-                            rhs_sub = rhs_h[: (steps_done + 1) * p, :]
-                            y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
-                            used_triangular = False
+                        v_curr = v_next_view
 
-                x_prev = x_chunk
-                x_chunk = _reconstruct_solution(
-                    x_prev,
-                    v_basis[:, : steps_done * p],
-                    y,
+                k_rows_final = col_offsets[-1]
+                used_triangular = True
+                with profiler.profile_range(label="BlockGMRES: lstsq", level="debug"):
+                    y = solve_triangular(
+                        r_mat[:k_cols, :k_cols],
+                        g_rhs[:k_cols, :],
+                        lower=False,
+                    )
+                    if not _sync_bool(bool(xp.all(xp.isfinite(y))), active_comm):
+                        h_sub = h_mat[:k_rows_final, :k_cols]
+                        rhs_sub = rhs_h[:k_rows_final, :]
+                        y, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
+                        used_triangular = False
+
+                x_act_prev = x_act
+                x_act = _reconstruct_solution(
+                    x_act_prev,
+                    v_basis,
+                    y * col_scale[None, :],
                     m_op,
                     self.precond_side,
                 )
+                if all_active:
+                    x_chunk = x_act
+                else:
+                    x_chunk[:, active_cols] = x_act
 
                 if converged_inner:
-                    r_check = b_chunk - apply_a(x_chunk)
+                    r_check = b_act - apply_a(x_act)
                     if self.precond_side == "left" and m_op is not None:
                         r_check = _apply_op(m_op, r_check)
                     r_check_norms = _distributed_norm(r_check, active_comm)
-                    if _sync_bool(bool(xp.all(r_check_norms <= tol)), active_comm):
+                    if _sync_bool(bool(xp.all(r_check_norms <= tol_act)), active_comm):
                         info = 0
                         break
                     if used_triangular:
-                        # An ill-conditioned R can amplify roundoff in solve_triangular
-                        # without truncating tiny singular values. Fall back once to
+                        # An ill-conditioned R (e.g. near-singular A M^-1) can
+                        # amplify roundoff in solve_triangular. Fall back once to
                         # SVD-based lstsq on the same Krylov basis before restarting.
                         with profiler.profile_range(
                             label="BlockGMRES: lstsq", level="debug"
                         ):
-                            h_sub = h_mat[: (steps_done + 1) * p, : steps_done * p]
-                            rhs_sub = rhs_h[: (steps_done + 1) * p, :]
+                            h_sub = h_mat[:k_rows_final, :k_cols]
+                            rhs_sub = rhs_h[:k_rows_final, :]
                             y_svd, *_ = xp.linalg.lstsq(h_sub, rhs_sub, rcond=None)
                         x_svd = _reconstruct_solution(
-                            x_prev,
-                            v_basis[:, : steps_done * p],
-                            y_svd,
+                            x_act_prev,
+                            v_basis,
+                            y_svd * col_scale[None, :],
                             m_op,
                             self.precond_side,
                         )
-                        r_svd = b_chunk - apply_a(x_svd)
+                        r_svd = b_act - apply_a(x_svd)
                         if self.precond_side == "left" and m_op is not None:
                             r_svd = _apply_op(m_op, r_svd)
                         r_svd_norms = _distributed_norm(r_svd, active_comm)
-                        if _sync_bool(bool(xp.all(r_svd_norms <= tol)), active_comm):
-                            x_chunk = x_svd
+                        if _sync_bool(
+                            bool(xp.all(r_svd_norms <= tol_act)), active_comm
+                        ):
+                            if all_active:
+                                x_chunk = x_svd
+                            else:
+                                x_chunk[:, active_cols] = x_svd
                             info = 0
                             break
                         if _sync_bool(
                             bool(xp.max(r_svd_norms) < xp.max(r_check_norms)),
                             active_comm,
                         ):
-                            x_chunk = x_svd
+                            if all_active:
+                                x_chunk = x_svd
+                            else:
+                                x_chunk[:, active_cols] = x_svd
 
         return x_chunk, info, col_histories
 
@@ -826,61 +1074,69 @@ def gmres(
     callback_type: str | None = None,
     debug: bool = False,
     comm: _SubCommunicator | None = None,
+    deflation_tol: float | None = 1e-12,
+    verbose: bool = False,
 ) -> tuple[NDArray, int] | tuple[NDArray, int, list[NDArray], NDArray]:
-    """Solves :math:`A X = B` using restarted Block GMRES.
+    """Solves $A X = B$ using restarted Block GMRES.
 
-    Functional wrapper around :class:`BlockGMRES` with a signature
-    compatible with :func:`scipy.sparse.linalg.gmres`.
+    Functional wrapper around `BlockGMRES` with a signature
+    compatible with `scipy.sparse.linalg.gmres`.
 
     Parameters
     ----------
     A : sparse.spmatrix, LinearOperator, DCSX, or NDArray
-        Linear system operator of shape ``(n, n)`` in serial mode, or
-        ``(n_local, n_global)`` in distributed mode (full matrix,
+        Linear system operator of shape `(n, n)` in serial mode, or
+        `(n_local, n_global)` in distributed mode (full matrix,
         row-split across ranks).
     b : NDArray
-        Right-hand side vector of shape ``(n,)`` or matrix of shape
-        ``(n, m)`` (local rows ``n_local`` in distributed mode).
+        Right-hand side vector of shape `(n,)` or matrix of shape
+        `(n, m)` (local rows `n_local` in distributed mode).
     x0 : NDArray, optional
-        Initial guess with the same shape as ``b``.
+        Initial guess with the same shape as `b`.
     rtol : float, optional
-        Relative convergence tolerance. Default is ``1e-5``.
+        Relative convergence tolerance. Default is `1e-5`.
     atol : float, optional
-        Absolute convergence tolerance. Default is ``0.0``.
+        Absolute convergence tolerance. Default is `0.0`.
     restart : int, optional
         Number of inner Block Arnoldi steps between restarts. Defaults
-        to ``20`` if ``None``.
+        to `20` if `None`.
     maxiter : int, optional
         Maximum number of outer restart cycles. Defaults to
-        ``min(10000, n)`` if ``None``.
+        `min(10000, n)` if `None`.
     M : sparse.spmatrix, LinearOperator, Callable, or None, optional
-        Preconditioner approximating :math:`A^{-1}`.
+        Preconditioner approximating $A^{-1}$.
     precond_side : str, optional
-        ``"right"`` (default) or ``"left"``.
+        `"right"` (default) or `"left"`.
     chunk_size : int, optional
         Number of right-hand side columns to solve per block. Defaults
         to all columns at once.
     callback : Callable, optional
         User-supplied function called after each inner iteration.
     callback_type : str, optional
-        ``"pr_norm"`` (default) or ``"x"``.
+        `"pr_norm"` (default) or `"x"`.
     debug : bool, optional
-        If ``True``, also return per-column residual histories and final
-        per-column residual norms. Default is ``False``.
+        If `True`, also return per-column residual histories and final
+        per-column residual norms. Default is `False`.
     comm : _SubCommunicator, optional
-        Subcommunicator for row-distributed solves. Default is ``None``.
+        Subcommunicator for row-distributed solves. Default is `None`.
+    deflation_tol : float or None, optional
+        Relative singular-value threshold for Krylov-subspace deflation.
+        Pass `None` or `0.0` to disable deflation. Default is `1e-12`.
+    verbose : bool, optional
+        If `True`, prints per-iteration estimated residual norms on
+        rank 0. Default is `False`.
 
     Returns
     -------
     X : NDArray
-        Approximate solution with the same shape as ``b``.
+        Approximate solution with the same shape as `b`.
     info : int
-        Convergence status (``0`` on convergence, positive integer
+        Convergence status (`0` on convergence, positive integer
         otherwise).
     residual_history : list[NDArray], optional
-        Returned only when ``debug=True``.
+        Returned only when `debug=True`.
     col_residuals : NDArray, optional
-        Returned only when ``debug=True``.
+        Returned only when `debug=True`.
 
     """
     solver = BlockGMRES(
@@ -892,6 +1148,8 @@ def gmres(
         chunk_size=chunk_size,
         debug=debug,
         comm=comm,
+        deflation_tol=deflation_tol,
+        verbose=verbose,
     )
     return solver.solve(
         A,
