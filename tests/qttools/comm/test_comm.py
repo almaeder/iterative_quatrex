@@ -368,3 +368,30 @@ def test_grouped_isend_irecv_asymmetric_back_to_back(
             for p, buf in recv_bufs.items():
                 expected = xp.full(buf.shape, p * 10 + step + 1, dtype=dtype)
                 assert xp.array_equal(buf, expected)
+
+
+@pytest.mark.mpi(min_size=2)
+@pytest.mark.parametrize("n_elems", [129600, 131072])
+def test_all_reduce_medium_buffer_integrity(
+    backend: str,
+    n_elems: int,
+):
+    """Tests `all_reduce` integrity on ~1 MiB float64 buffers.
+
+    Guards against silent packet corruption in NCCL's `LL128` protocol
+    on medium-sized (~1 MiB) multi-node reductions.
+    """
+    test_comm = comm.block
+    if test_comm.size < 2:
+        pytest.skip("Requires block communicator with at least 2 ranks.")
+
+    base = xp.arange(n_elems, dtype=xp.float64) * 1e-6
+    rank_sum = test_comm.size * (test_comm.size + 1) / 2.0
+
+    for rep in range(10):
+        offset = float(rep + 1)
+        sendbuf = base + float(test_comm.rank + 1) + offset
+        recvbuf = xp.empty_like(sendbuf)
+        test_comm.all_reduce(sendbuf, recvbuf, op="sum")
+        expected = test_comm.size * (base + offset) + rank_sum
+        assert xp.allclose(recvbuf, expected, rtol=1e-12, atol=1e-12)

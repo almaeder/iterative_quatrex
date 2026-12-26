@@ -2,6 +2,8 @@
 
 """Includes the singleton communicator."""
 
+import os
+
 import numpy as np
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as global_comm
@@ -201,6 +203,14 @@ class _SubCommunicator:
 
         if not nccl.available:
             raise RuntimeError("NCCL is not available.")
+
+        # Work around silent data corruption in NCCL 2.29.7's LL128 protocol
+        # during multi-node all_reduce (~1 MiB buffers) over AWS Libfabric.
+        if (
+            nccl.get_version() == 22907
+            and os.environ.get("NCCL_NET") == "AWS Libfabric"
+        ):
+            os.environ.setdefault("NCCL_PROTO", "^LL128")
 
         from cupyx import distributed
         from cupyx.distributed import _store
