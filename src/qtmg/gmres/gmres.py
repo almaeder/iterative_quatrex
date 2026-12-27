@@ -426,7 +426,8 @@ def _reconstruct_solution(
         Updated solution block of shape `(n, p)`.
 
     """
-    update = v_basis.linear_comb(y)
+    with profiler.profile_range(label="BlockGMRES: linear_comb", level="debug"):
+        update = v_basis.linear_comb(y)
     if precond_side == "right" and preconditioner is not None:
         update = _apply_op(preconditioner, update)
     return x0 + update
@@ -957,7 +958,10 @@ class BlockGMRES:
             if _accepts_distributed_input(A):
 
                 def apply_a(x: NDArray) -> NDArray:
-                    return _apply_op(A, x)
+                    with profiler.profile_range(
+                        label="BlockGMRES: apply_a", level="debug"
+                    ):
+                        return _apply_op(A, x)
 
             else:
                 uniform_rows = bool(np.all(row_counts == row_counts[0]))
@@ -972,9 +976,14 @@ class BlockGMRES:
                         ] = True
 
                 def apply_a(x: NDArray) -> NDArray:
-                    assert self.comm is not None
-                    x_global = _all_gather_rows(x, self.comm, uniform_rows, gather_mask)
-                    return _apply_op(A, x_global)
+                    with profiler.profile_range(
+                        label="BlockGMRES: apply_a", level="debug"
+                    ):
+                        assert self.comm is not None
+                        x_global = _all_gather_rows(
+                            x, self.comm, uniform_rows, gather_mask
+                        )
+                        return _apply_op(A, x_global)
 
         else:
             row_counts = None
@@ -991,7 +1000,8 @@ class BlockGMRES:
                 )
 
             def apply_a(x: NDArray) -> NDArray:
-                return _apply_op(A, x)
+                with profiler.profile_range(label="BlockGMRES: apply_a", level="debug"):
+                    return _apply_op(A, x)
 
         dtypes = [b_2d.dtype]
         if hasattr(A, "dtype"):

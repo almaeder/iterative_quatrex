@@ -367,19 +367,22 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         # Stream one subdomain at a time so we never hold all new submatrices
         # simultaneously alongside self._submatrices and a_csr.
-        for k in range(len(self.local_overlapping.indices)):
-            a_k = self._extract_single_submatrix(a_csr, k)
-            if a_k is None:
-                continue
-            cached = self._submatrices[k]
-            if cached is None or not _same_sparsity_pattern(cached, a_k):
-                del a_k, a_csr
-                raise ValueError(
-                    f"Subdomain {k} sparsity pattern changed since analyze(). "
-                    "Call analyze(a) again before factorizing."
-                )
-            cached.data = a_k.data
-            del a_k
+        with profiler.profile_range(
+            label="SchwarzPreconditioner: extract_submatrices", level="debug"
+        ):
+            for k in range(len(self.local_overlapping.indices)):
+                a_k = self._extract_single_submatrix(a_csr, k)
+                if a_k is None:
+                    continue
+                cached = self._submatrices[k]
+                if cached is None or not _same_sparsity_pattern(cached, a_k):
+                    del a_k, a_csr
+                    raise ValueError(
+                        f"Subdomain {k} sparsity pattern changed since analyze(). "
+                        "Call analyze(a) again before factorizing."
+                    )
+                cached.data = a_k.data
+                del a_k
 
         del a_csr
 
@@ -530,6 +533,11 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
 
         lu_nnz_sum = 0
         has_lu_nnz = False
+        factor_flops_sum = 0
+        has_factor_flops = False
+        woodbury_factor_flops_sum = 0.0
+        trsv_flops_per_col = 0.0
+        woodbury_solve_flops_per_col = 0.0
         cudss_perm_sum = 0
         cudss_peak_est = 0
         has_cudss_est = False
@@ -583,9 +591,38 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             woodbury_total_bytes += int(wb_info["total_woodbury_bytes"])
 
             base_info = wb_info["base_solver_info"]
+            view_mult = 2 if solver.matrix_view in ("upper", "lower") else 1
+            solver_is_cplx = bool(
+                xp.issubdtype(solver.matrix_dtype, xp.complexfloating)
+            )
+            precond_is_cplx = bool(xp.issubdtype(self.dtype, xp.complexfloating))
+            # FLOPs per FMA: real*real=2, real*complex(real-aware)=4, complex*complex=8.
+            trsv_fma = 8 if solver_is_cplx else (4 if precond_is_cplx else 2)
+            wb_fma = 8 if precond_is_cplx else 2
+
+            lu_nnz_k = 0
             if "lu_nnz" in base_info:
                 has_lu_nnz = True
-                lu_nnz_sum += int(base_info["lu_nnz"])
+                lu_nnz_k = int(base_info["lu_nnz"])
+                lu_nnz_sum += lu_nnz_k
+                trsv_flops_per_col += float(view_mult * trsv_fma * lu_nnz_k)
+            if "factor_flops" in base_info:
+                has_factor_flops = True
+                factor_flops_sum += int(base_info["factor_flops"])
+
+            if rank_k > 0:
+                v_nnz_k = int(wb_info.get("v_nnz", 0))
+                w_nrows_k = int(wb_info.get("w_nrows", 0))
+                # Woodbury factorize: W = A0^-1 U (trsv for rank_k cols) + V@W + lu_factor(K).
+                woodbury_factor_flops_sum += (
+                    float(view_mult * trsv_fma * lu_nnz_k * rank_k)
+                    + float(wb_fma * v_nnz_k * rank_k)
+                    + float((wb_fma / 3.0) * (rank_k**3))
+                )
+                # Woodbury solve per col: V@y + lu_solve(K, Vy) + W@t.
+                woodbury_solve_flops_per_col += float(
+                    wb_fma * (v_nnz_k + rank_k * rank_k + w_nrows_k * rank_k)
+                )
             if "cudss_perm_dev_bytes" in base_info:
                 has_cudss_est = True
                 perm_k = int(base_info["cudss_perm_dev_bytes"])
@@ -608,6 +645,10 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             "submatrix_nnz_sum": sub_nnz_sum,
             "submatrix_bytes": submatrix_bytes,
             "lu_nnz_sum": lu_nnz_sum if has_lu_nnz else None,
+            "factor_flops_sum": factor_flops_sum if has_factor_flops else None,
+            "woodbury_factor_flops_sum": woodbury_factor_flops_sum,
+            "trsv_flops_per_col": trsv_flops_per_col,
+            "woodbury_solve_flops_per_col": woodbury_solve_flops_per_col,
             "fill_in_ratio": (
                 (lu_nnz_sum / sub_nnz_sum)
                 if (has_lu_nnz and sub_nnz_sum > 0)

@@ -24,6 +24,7 @@ from common import (
     sync_and_barrier,
     timed_woodbury_recover,
 )
+from flops import estimate_direct_flops
 from generate import BenchmarkSystem
 from memory_tracker import (
     bytes_to_gib,
@@ -564,6 +565,16 @@ def run_benchmark(
                     t_total = t_analyze + t_factorize + t_solve + t_woodbury
 
                     rhs_cols = int(rhs.shape[1])
+                    direct_flops = estimate_direct_flops(
+                        fact_info,
+                        rhs_cols=rhs_cols,
+                        matrix_view=matrix_view,
+                        mat_dtype=matrix_dtype,
+                        rhs_dtype=rhs.dtype,
+                        t_factorize=t_factorize,
+                        t_solve=t_solve,
+                        subcomm=subcomm,
+                    )
 
                     del phi, a_sp
 
@@ -625,6 +636,10 @@ def run_benchmark(
                         mem_peak_pool_per_rank_gib=format_rank_gib(peak_pool_per_rank),
                         mem_peak_device_per_rank_gib=format_rank_gib(peak_dev_per_rank),
                         mem_after_factor_per_rank_gib=format_rank_gib(after_fac_ranks),
+                        flops_factorize=direct_flops.flops_factorize,
+                        flops_solve=direct_flops.flops_solve,
+                        tflops_factorize=direct_flops.tflops_factorize,
+                        tflops_solve=direct_flops.tflops_solve,
                     )
                     append_direct_result_csv(csv_path, row)
 
@@ -642,6 +657,16 @@ def run_benchmark(
                             if system.low_rank_obc
                             else ""
                         )
+                        tf_parts = []
+                        if not np.isnan(direct_flops.tflops_factorize):
+                            tf_parts.append(
+                                f"fac={direct_flops.tflops_factorize:.2f}TF/s"
+                            )
+                        if not np.isnan(direct_flops.tflops_solve):
+                            tf_parts.append(
+                                f"solve={direct_flops.tflops_solve:.2f}TF/s"
+                            )
+                        tf_str = f" | {' '.join(tf_parts)}" if tf_parts else ""
                         print(
                             f"[{system.name} | {solver_label} {backend} "
                             f"r={subcomm.size} obc={obc_tag} view={matrix_view}] "
@@ -652,7 +677,7 @@ def run_benchmark(
                             f"fact={t_factorize:.3f}s, "
                             f"solve={t_solve:.3f}s, "
                             f"{wb_str}"
-                            f"total={t_total:.3f}s | "
+                            f"total={t_total:.3f}s{tf_str} | "
                             f"peak_pool={bytes_to_gib(peak_pool_max):.2f}GiB/GPU "
                             f"({bytes_to_gib(peak_pool_sum):.2f}GiB sum)",
                             flush=True,

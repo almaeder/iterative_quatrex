@@ -20,6 +20,7 @@ from common import (
     PartitionSpec,
     append_result_csv,
     build_verified_partition,
+    extract_factorize_breakdown,
     format_domain_size,
     format_partitions,
     infer_partitions,
@@ -34,6 +35,7 @@ from common import (
     timed_analyze,
     timed_factorize,
 )
+from flops import estimate_gmres_solve_flops, estimate_schwarz_factorize_flops
 from generate import BenchmarkSystem
 from memory_tracker import (
     bytes_to_gib,
@@ -497,6 +499,7 @@ def run_benchmark(
                                 did_analyze = False
 
                             free_mempool()
+                            fac_ev_start = len(profiler.eventlog)
                             with track_phase_memory(
                                 subcomm, enable_hook=track_memory
                             ) as mem_fac:
@@ -507,6 +510,11 @@ def run_benchmark(
                                     profiler=profiler,
                                     label=f"schwarz factorize, energy={energy}",
                                 )
+                            fac_breakdown = extract_factorize_breakdown(
+                                profiler.eventlog[fac_ev_start:],
+                                t_factorize,
+                                subcomm,
+                            )
                             assert mem_fac.stats is not None
                             fac_peak_max = mem_fac.stats.pool_peak_max
                             fac_peak_sum = mem_fac.stats.pool_peak_sum
@@ -520,6 +528,16 @@ def run_benchmark(
                             t_pre = t_analyze + t_factorize
 
                             precond_mem = precond.get_memory_info()
+                            fac_flops = estimate_schwarz_factorize_flops(
+                                precond_mem,
+                                t_factorize=t_factorize,
+                                t_fac_cudss_max=(
+                                    fac_breakdown.cudss[2]
+                                    if fac_breakdown.cudss is not None
+                                    else float("nan")
+                                ),
+                                subcomm=subcomm,
+                            )
                             n_local_doms_max, _ = reduce_max_sum_int(
                                 int(precond_mem["n_local_domains"]), subcomm
                             )
@@ -586,6 +604,24 @@ def run_benchmark(
                                     profiler=profiler,
                                     log_memory=log_memory and sample_idx == 0,
                                     track_memory=track_memory,
+                                )
+
+                                gmres_dtype = xp.result_type(
+                                    rhs_work.dtype, a_mat.dtype, precond_dtype
+                                )
+                                solve_flops = estimate_gmres_solve_flops(
+                                    a_mat=a_mat,
+                                    precond_mem=precond_mem,
+                                    n_global_rows=system.n_orbitals,
+                                    rhs_cols=res.rhs_cols,
+                                    chunk_iters=res.chunk_iters,
+                                    total_matvecs=res.total_matvecs,
+                                    gmres_dtype=gmres_dtype,
+                                    t_solve=res.t_solve,
+                                    subcomm=subcomm,
+                                    chunk_size=chunk_size,
+                                    rhs_groups=rhs_groups,
+                                    restart=restart,
                                 )
 
                                 peak_pool_per_rank = elementwise_max_ranks(
@@ -739,6 +775,14 @@ def run_benchmark(
                                     mem_after_factor_per_rank_gib=format_rank_gib(
                                         after_fac_ranks
                                     ),
+                                    **fac_breakdown.to_csv_fields(),
+                                    **res.solve_breakdown.to_csv_fields(),
+                                    flops_factorize=fac_flops.flops_factorize,
+                                    flops_factorize_cudss=fac_flops.flops_factorize_cudss,
+                                    flops_solve=solve_flops.flops_solve,
+                                    tflops_factorize=fac_flops.tflops_factorize,
+                                    tflops_factorize_cudss=fac_flops.tflops_factorize_cudss,
+                                    tflops_solve=solve_flops.tflops_solve,
                                 )
                                 append_result_csv(csv_path, row)
 
@@ -758,6 +802,18 @@ def run_benchmark(
                                         if system.low_rank_obc
                                         else ""
                                     )
+                                    tf_parts = []
+                                    if not np.isnan(fac_flops.tflops_factorize):
+                                        tf_parts.append(
+                                            f"fac={fac_flops.tflops_factorize:.2f}TF/s"
+                                        )
+                                    if not np.isnan(solve_flops.tflops_solve):
+                                        tf_parts.append(
+                                            f"solve={solve_flops.tflops_solve:.2f}TF/s"
+                                        )
+                                    tf_str = (
+                                        f" | {' '.join(tf_parts)}" if tf_parts else ""
+                                    )
                                     print(
                                         f"[{system.name} | {backend} r={subcomm.size} "
                                         f"obc={obc_tag}] E={res.energy:.3f} eV{sample_str} | "
@@ -773,7 +829,7 @@ def run_benchmark(
                                         f"(asm={res.t_assemble:.2f}s, "
                                         f"analyze={res.t_analyze:.2f}s, "
                                         f"fact={res.t_factorize:.2f}s, "
-                                        f"solve={res.t_solve:.2f}s{wb_str}) | "
+                                        f"solve={res.t_solve:.2f}s{wb_str}){tf_str} | "
                                         f"peak_pool={bytes_to_gib(peak_pool_max):.2f}GiB/GPU "
                                         f"({bytes_to_gib(peak_pool_sum):.2f}GiB sum, "
                                         f"gmres_sub={bytes_to_gib(res.mem_gmres_subspace_max):.2f}GiB)",

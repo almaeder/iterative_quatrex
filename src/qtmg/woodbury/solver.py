@@ -281,30 +281,36 @@ class WoodburySolver:
                 f"update shape {update.shape} does not match a0 shape {a0.shape}."
             )
 
-        w_out, vw = self._compute_w_and_vw(update, output_rows)
+        with profiler.profile_range(
+            label="WoodburySolver: compute_w_vw", level="debug"
+        ):
+            w_out, vw = self._compute_w_and_vw(update, output_rows)
 
-        # Form capacitance matrix K = C^{-1} + V @ W in place when dtype matches.
-        c_inv = update.get_c_inv()
-        k_dtype = xp.result_type(
-            vw.dtype,
-            c_inv.dtype if c_inv is not None else xp.float64,
-        )
-        k_mat = vw if vw.dtype == k_dtype else vw.astype(k_dtype)
-        del vw
-        r = update.rank
-        if c_inv is None:
-            diag_idx = xp.arange(r)
-            k_mat[diag_idx, diag_idx] += 1.0
-        elif c_inv.ndim == 1:
-            diag_idx = xp.arange(r)
-            k_mat[diag_idx, diag_idx] += c_inv.astype(k_dtype, copy=False)
-        else:
-            k_mat += c_inv.astype(k_dtype, copy=False)
+        with profiler.profile_range(
+            label="WoodburySolver: capacitance_lu", level="debug"
+        ):
+            # Form capacitance matrix K = C^{-1} + V @ W in place when dtype matches.
+            c_inv = update.get_c_inv()
+            k_dtype = xp.result_type(
+                vw.dtype,
+                c_inv.dtype if c_inv is not None else xp.float64,
+            )
+            k_mat = vw if vw.dtype == k_dtype else vw.astype(k_dtype)
+            del vw
+            r = update.rank
+            if c_inv is None:
+                diag_idx = xp.arange(r)
+                k_mat[diag_idx, diag_idx] += 1.0
+            elif c_inv.ndim == 1:
+                diag_idx = xp.arange(r)
+                k_mat[diag_idx, diag_idx] += c_inv.astype(k_dtype, copy=False)
+            else:
+                k_mat += c_inv.astype(k_dtype, copy=False)
 
-        self._k_lu = dense_linalg.lu_factor(k_mat)
-        self._k_dtype = k_dtype
-        self._w = w_out
-        self._update = update
+            self._k_lu = dense_linalg.lu_factor(k_mat)
+            self._k_dtype = k_dtype
+            self._w = w_out
+            self._update = update
 
     @profiler.profile(label="WoodburySolver: solve", level="debug")
     def solve(self, b: NDArray) -> NDArray:
@@ -380,8 +386,16 @@ class WoodburySolver:
                 elif hasattr(buf, "nbytes"):
                     update_bytes += int(buf.nbytes)
 
+        w_nrows = int(self._w.shape[0]) if self._w is not None else 0
+        v_nnz = 0
+        if self._update is not None:
+            v_buf = self._update.v
+            v_nnz = int(v_buf.nnz) if sparse.issparse(v_buf) else int(v_buf.size)
+
         return {
             "rank": self.rank,
+            "w_nrows": w_nrows,
+            "v_nnz": v_nnz,
             "w_bytes": w_bytes,
             "k_lu_bytes": k_lu_bytes,
             "update_bytes": update_bytes,

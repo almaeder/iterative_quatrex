@@ -509,6 +509,29 @@ class cuDSS(WFSolver):
             pass
 
         try:
+            flops_arr = np.zeros(1, dtype=np.int64)
+            cudss.data_get(
+                self._solver_handle,
+                self._solver_data,
+                cudss.DataParam.FLOPS,
+                flops_arr.ctypes.data,
+                flops_arr.nbytes,
+                size_written.ctypes.data,
+            )
+            raw_flops = int(flops_arr[0])
+            if raw_flops >= 0:
+                # cuDSS CUDSS_DATA_FLOPS counts scalar/element ops (1 complex
+                # FMA = 2 element ops instead of 8 real FLOPs), so scale by 4
+                # for complex dtypes to report standard real FLOPs.
+                arith_scale = (
+                    4 if xp.issubdtype(self.matrix_dtype, xp.complexfloating) else 1
+                )
+                info["factor_flops"] = raw_flops * arith_scale
+                info["factor_flops_is_global"] = self._comm is not None
+        except Exception:
+            pass
+
+        try:
             mem_estimates = np.zeros(16, dtype=np.int64)
             cudss.data_get(
                 self._solver_handle,

@@ -476,6 +476,13 @@ def _parse_rank_floats(raw: str) -> list[float]:
     return [float(x) for x in raw.split(";") if x.strip()]
 
 
+def _parse_triplet(raw: str) -> tuple[float, float, float] | None:
+    vals = _parse_rank_floats(raw)
+    if len(vals) != 3 or any(np.isnan(v) for v in vals):
+        return None
+    return (vals[0], vals[1], vals[2])
+
+
 def _parse_chunk_iters(raw: str) -> list[int]:
     if not raw.strip():
         return []
@@ -595,6 +602,30 @@ def _parse_schwarz_row(raw: dict[str, str]) -> dict:
             raw.get("mem_after_factor_per_rank_gib", "")
         ),
         "has_memory": not np.isnan(_opt_float(raw, "mem_peak_pool_max_gib")),
+        "t_fac_redistribute": _parse_triplet(raw.get("t_fac_redistribute", "")),
+        "t_fac_extract": _parse_triplet(raw.get("t_fac_extract", "")),
+        "t_fac_cudss": _parse_triplet(raw.get("t_fac_cudss", "")),
+        "t_fac_woodbury_w": _parse_triplet(raw.get("t_fac_woodbury_w", "")),
+        "t_fac_woodbury_lu": _parse_triplet(raw.get("t_fac_woodbury_lu", "")),
+        "t_fac_other": _parse_triplet(raw.get("t_fac_other", "")),
+        "t_fac_total_stats": _parse_triplet(raw.get("t_fac_total_stats", "")),
+        "has_factorize_breakdown": _parse_triplet(raw.get("t_fac_cudss", ""))
+        is not None,
+        "t_sol_cudss": _parse_triplet(raw.get("t_sol_cudss", "")),
+        "t_sol_woodbury": _parse_triplet(raw.get("t_sol_woodbury", "")),
+        "t_sol_comm": _parse_triplet(raw.get("t_sol_comm", "")),
+        "t_sol_matvec": _parse_triplet(raw.get("t_sol_matvec", "")),
+        "t_sol_ortho": _parse_triplet(raw.get("t_sol_ortho", "")),
+        "t_sol_lstsq": _parse_triplet(raw.get("t_sol_lstsq", "")),
+        "t_sol_reconstruct": _parse_triplet(raw.get("t_sol_reconstruct", "")),
+        "t_sol_other": _parse_triplet(raw.get("t_sol_other", "")),
+        "has_solve_breakdown": _parse_triplet(raw.get("t_sol_cudss", "")) is not None,
+        "flops_factorize": _opt_float(raw, "flops_factorize"),
+        "flops_factorize_cudss": _opt_float(raw, "flops_factorize_cudss"),
+        "flops_solve": _opt_float(raw, "flops_solve"),
+        "tflops_factorize": _opt_float(raw, "tflops_factorize"),
+        "tflops_factorize_cudss": _opt_float(raw, "tflops_factorize_cudss"),
+        "tflops_solve": _opt_float(raw, "tflops_solve"),
     }
 
 
@@ -653,6 +684,10 @@ def _parse_direct_row(raw: dict[str, str]) -> dict:
             raw.get("mem_after_factor_per_rank_gib", "")
         ),
         "has_memory": not np.isnan(_opt_float(raw, "mem_peak_pool_max_gib")),
+        "flops_factorize": _opt_float(raw, "flops_factorize"),
+        "flops_solve": _opt_float(raw, "flops_solve"),
+        "tflops_factorize": _opt_float(raw, "tflops_factorize"),
+        "tflops_solve": _opt_float(raw, "tflops_solve"),
     }
 
 
@@ -984,6 +1019,173 @@ def plot_timing_comparison(
     _finalize_figure(fig, output_path, title=title, settings=settings)
 
 
+_FAC_SEGMENTS: list[tuple[str, str, str]] = [
+    ("t_fac_redistribute", "Redistribute matrix", "#17becf"),
+    ("t_fac_extract", "Extract submatrices", "#bcbd22"),
+    ("t_fac_cudss", "Subdomain factorize", "#ff7f0e"),
+    ("t_fac_woodbury_w", "Woodbury W = A0⁻¹U", "#9467bd"),
+    ("t_fac_woodbury_lu", "Woodbury K dense LU", "#e377c2"),
+    ("t_fac_other", "Other / Overhead", "#7f7f7f"),
+]
+
+_SOL_SEGMENTS: list[tuple[str, str, str]] = [
+    ("t_sol_cudss", "Subdomain solve", "#2ca02c"),
+    ("t_sol_woodbury", "Woodbury correction", "#9467bd"),
+    ("t_sol_comm", "Schwarz comm (gather/scatter)", "#17becf"),
+    ("t_sol_matvec", "System MatVec (A x)", "#1f77b4"),
+    ("t_sol_ortho", "Orthogonalization (CGS2+TSQR)", "#ff7f0e"),
+    ("t_sol_lstsq", "Least Squares / QR", "#d62728"),
+    ("t_sol_reconstruct", "Reconstruct (V y)", "#bcbd22"),
+    ("t_sol_other", "Other / Overhead", "#7f7f7f"),
+]
+
+
+def _mean_triplet_for_rows(rows: list[dict], key: str) -> tuple[float, float, float]:
+    trips = [r[key] for r in rows if r.get(key) is not None]
+    if not trips:
+        return (0.0, 0.0, 0.0)
+    arr = np.asarray(trips, dtype=float)
+    return (
+        float(np.mean(arr[:, 0])),
+        float(np.mean(arr[:, 1])),
+        float(np.mean(arr[:, 2])),
+    )
+
+
+def _fmt_tflops_note(flops: float, time_s: float, n_ranks: int) -> str:
+    if np.isnan(flops) or flops <= 0.0 or time_s <= 0.0:
+        return ""
+    tf = flops / (time_s * 1e12)
+    if n_ranks > 1:
+        return f"\n{tf:.2f} TF/s\n({tf / n_ranks:.2f}/GPU)"
+    return f"\n{tf:.2f} TF/s"
+
+
+def _draw_critical_path_stacked_bars(
+    ax: plt.Axes,
+    *,
+    group_labels: list[str],
+    segment_defs: list[tuple[str, str, str]],
+    values_by_group: list[dict[str, tuple[float, float, float]]],
+    multi_rank: bool,
+    mean_marker_mode: str = "none",
+    mean_marker_label: str | None = None,
+    max_annotations: list[str] | None = None,
+    rotate_xticks: float = 0.0,
+) -> None:
+    """Draws single-bar-per-group critical-path stacked bars with optional mean-rank markers.
+
+    Each bar displays the critical-path (bottleneck, ``max``) rank breakdown so
+    that stacked segments sum cleanly to the wall-clock phase time without
+    mixing inter-rank idle wait into communication segments. When
+    ``multi_rank`` is True, a horizontal dashed marker overlays either the
+    mean-rank total (``mean_marker_mode="total"``) or the mean-rank value of
+    the first segment (``mean_marker_mode="first_segment"``) to highlight load
+    imbalance.
+    """
+    n_groups = len(group_labels)
+    x_centers = np.arange(n_groups, dtype=float)
+    bar_w = 0.42 if n_groups == 1 else min(0.55, 0.8 / max(1, n_groups / 3))
+
+    active_segs = [
+        (key, lbl, col)
+        for key, lbl, col in segment_defs
+        if any(vals.get(key, (0.0, 0.0, 0.0))[2] > 1e-9 for vals in values_by_group)
+    ]
+
+    bottom = np.zeros(n_groups, dtype=float)
+    for key, seg_label, color in active_segs:
+        heights = np.array(
+            [vals.get(key, (0.0, 0.0, 0.0))[2] for vals in values_by_group],
+            dtype=float,
+        )
+        ax.bar(
+            x_centers,
+            heights,
+            width=bar_w,
+            bottom=bottom,
+            label=seg_label,
+            color=color,
+            edgecolor="none",
+        )
+        bottom = bottom + heights
+
+    max_height = float(np.max(bottom)) if bottom.size > 0 else 0.0
+
+    # Overlay mean-rank dashed marker to visualize load imbalance cleanly.
+    if multi_rank and mean_marker_mode in ("total", "first_segment") and segment_defs:
+        first_key = segment_defs[0][0]
+        mean_vals = np.zeros(n_groups, dtype=float)
+        for g_idx, vals in enumerate(values_by_group):
+            if mean_marker_mode == "total":
+                mean_vals[g_idx] = sum(
+                    vals.get(k, (0.0, 0.0, 0.0))[1] for k, _, _ in segment_defs
+                )
+            else:
+                mean_vals[g_idx] = vals.get(first_key, (0.0, 0.0, 0.0))[1]
+
+        half_w = bar_w * 0.52
+        labeled_marker = False
+        for g_idx in range(n_groups):
+            ym = float(mean_vals[g_idx])
+            if ym <= 1e-9:
+                continue
+            xi = float(x_centers[g_idx])
+            ax.plot(
+                [xi - half_w, xi + half_w],
+                [ym, ym],
+                color="white",
+                linestyle="-",
+                linewidth=2.8,
+                alpha=0.85,
+                zorder=4,
+            )
+            ax.plot(
+                [xi - half_w, xi + half_w],
+                [ym, ym],
+                color="#111111",
+                linestyle="--",
+                linewidth=1.5,
+                label=mean_marker_label if not labeled_marker else None,
+                zorder=5,
+            )
+            labeled_marker = True
+
+    for g_idx in range(n_groups):
+        tot_max = float(bottom[g_idx])
+        extra = (
+            max_annotations[g_idx]
+            if max_annotations is not None and g_idx < len(max_annotations)
+            else ""
+        )
+        ax.text(
+            x_centers[g_idx],
+            tot_max,
+            f"{tot_max:.2f}s{extra}",
+            ha="center",
+            va="bottom",
+            fontsize=7.6 if n_groups > 3 else 8.2,
+            fontweight="bold" if n_groups == 1 else "normal",
+        )
+
+    ax.set_xticks(x_centers)
+    ax.set_xticklabels(
+        group_labels,
+        rotation=rotate_xticks,
+        ha="right" if rotate_xticks > 0 else "center",
+        fontsize=8.5 if n_groups <= 6 else 8.0,
+    )
+    if n_groups == 1:
+        ax.set_xlim(-0.55, 0.55)
+    else:
+        ax.set_xlim(-0.6, n_groups - 0.4)
+
+    ax.set_ylabel("Wall time (s)")
+    top_mult = 1.32 if (max_annotations and any(max_annotations)) else 1.18
+    ax.set_ylim(bottom=0, top=max(max_height * top_mult, 1e-6))
+    ax.grid(axis="y")
+
+
 def plot_schwarz_phase_breakdown(
     groups_by_label: dict[str, list[dict]],
     *,
@@ -991,90 +1193,504 @@ def plot_schwarz_phase_breakdown(
     output_path: Path,
     settings: Sequence[tuple[str, str]] | None = None,
 ) -> None:
-    """Plots stacked bar charts of total and per-energy Schwarz phase times."""
+    """Plots unified multi-row stacked bar charts (overall, factorize, GMRES solve)."""
     if not groups_by_label:
         return
 
     labels = sorted(groups_by_label.keys())
-    x = np.arange(len(labels))
+    single_config = len(labels) == 1
+    all_rows = [r for grp in groups_by_label.values() for r in grp]
+    has_fac_bd = any(r.get("has_factorize_breakdown", False) for r in all_rows)
+    has_sol_bd = any(r.get("has_solve_breakdown", False) for r in all_rows)
+    multi_rank = any(r["n_ranks"] > 1 for r in all_rows)
 
-    tot_an = np.zeros(len(labels), dtype=float)
-    tot_fac = np.zeros(len(labels), dtype=float)
-    tot_sol = np.zeros(len(labels), dtype=float)
-    tot_wb = np.zeros(len(labels), dtype=float)
-    mean_an = np.zeros(len(labels), dtype=float)
-    mean_fac = np.zeros(len(labels), dtype=float)
-    mean_sol = np.zeros(len(labels), dtype=float)
-    mean_wb = np.zeros(len(labels), dtype=float)
+    if settings is None and single_config and all_rows:
+        r0 = all_rows[0]
+        settings = _format_schwarz_settings(
+            backend=r0["backend"],
+            n_ranks=r0["n_ranks"],
+            low_rank_obc=r0["low_rank_obc"],
+            woodbury_obc=r0["woodbury_obc"],
+            woodbury_cap=r0["woodbury_cap"],
+            woodbury_rhs_chunk_size=r0["woodbury_rhs_chunk_size"],
+            domain_size=r0["domain_size"],
+            partitions=r0["partitions"],
+            overlap=r0["overlap"],
+            cap_strength=r0["cap_strength"],
+            chunk_size=r0["chunk_size"],
+            rtol=r0["rtol"],
+            restart=r0["restart"],
+            maxiter=r0["maxiter"],
+            reanalyze=r0["reanalyze"],
+            split_contacts=r0["split_contacts"],
+            split_reflected=r0["split_reflected"],
+            is_two_level=r0["is_two_level"],
+            n_modes=r0["n_modes"],
+            restriction=r0["restriction"],
+            two_level_mode=r0["two_level_mode"],
+        )
 
-    for idx, label in enumerate(labels):
-        energies, by_energy = _aggregate_by_energy(groups_by_label[label])
-        e_an = [
-            float(np.mean([r["t_analyze"] for r in by_energy[e]])) for e in energies
-        ]
-        e_fac = [
-            float(np.mean([r["t_factorize"] for r in by_energy[e]])) for e in energies
-        ]
-        e_sol = [float(np.mean([r["t_solve"] for r in by_energy[e]])) for e in energies]
-        e_wb = [
-            float(np.mean([r.get("t_woodbury", 0.0) for r in by_energy[e]]))
-            for e in energies
-        ]
-        analyzed_an = [
-            float(np.mean([r["t_analyze"] for r in by_energy[e] if r["reanalyzed"]]))
-            for e in energies
-            if any(r["reanalyzed"] for r in by_energy[e])
-        ]
+    n_rows = 1 + int(has_fac_bd) + int(has_sol_bd)
+    if single_config:
+        energies_single, by_energy_single = _aggregate_by_energy(
+            groups_by_label[labels[0]]
+        )
+        n_e = len(energies_single)
+        fig_w = max(11.0, 4.0 + 1.65 * n_e)
+        width_ratios = [1.0, max(1.6, 0.55 * n_e)]
+    else:
+        energies_single, by_energy_single = [], {}
+        fig_w = max(11.5, 2.4 * len(labels) + 5.0)
+        width_ratios = [1.0, 1.0]
 
-        tot_an[idx] = float(np.sum(e_an))
-        tot_fac[idx] = float(np.sum(e_fac))
-        tot_sol[idx] = float(np.sum(e_sol))
-        tot_wb[idx] = float(np.sum(e_wb))
-        mean_an[idx] = float(np.mean(analyzed_an)) if analyzed_an else 0.0
-        mean_fac[idx] = float(np.mean(e_fac)) if e_fac else 0.0
-        mean_sol[idx] = float(np.mean(e_sol)) if e_sol else 0.0
-        mean_wb[idx] = float(np.mean(e_wb)) if e_wb else 0.0
+    fig, axes_grid = plt.subplots(
+        n_rows,
+        2,
+        figsize=(fig_w, 4.1 * n_rows),
+        gridspec_kw={"width_ratios": width_ratios},
+        squeeze=False,
+    )
 
-    width = min(0.6, 0.8 / max(1, len(labels) / 3))
-    fig, axes = plt.subplots(1, 2, figsize=(max(9.0, 2.2 * len(labels) + 4.0), 5.0))
+    # ---- Row 0: Overall Phase Breakdown ----
+    ax_ov_l, ax_ov_r = axes_grid[0, 0], axes_grid[0, 1]
+    if single_config:
+        e_an = np.array(
+            [
+                float(np.mean([r["t_analyze"] for r in by_energy_single[e]]))
+                for e in energies_single
+            ]
+        )
+        e_fac = np.array(
+            [
+                float(np.mean([r["t_factorize"] for r in by_energy_single[e]]))
+                for e in energies_single
+            ]
+        )
+        e_sol = np.array(
+            [
+                float(np.mean([r["t_solve"] for r in by_energy_single[e]]))
+                for e in energies_single
+            ]
+        )
+        e_wb = np.array(
+            [
+                float(np.mean([r.get("t_woodbury", 0.0) for r in by_energy_single[e]]))
+                for e in energies_single
+            ]
+        )
+        has_wb = bool(np.any(e_wb > 0.0))
 
-    for ax, (an, fac, sol, wb), subtitle in (
-        (axes[0], (tot_an, tot_fac, tot_sol, tot_wb), "Total across energies"),
-        (
-            axes[1],
-            (mean_an, mean_fac, mean_sol, mean_wb),
-            "Mean per phase (analyzed / energy)",
-        ),
-    ):
-        ax.bar(x, an, width=width, label="Analyze", color="C0")
-        ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
-        ax.bar(x, sol, width=width, bottom=an + fac, label="GMRES Solve", color="C2")
-        if np.any(wb > 0.0):
-            ax.bar(
-                x,
-                wb,
-                width=width,
-                bottom=an + fac + sol,
+        x0 = np.array([0.0])
+        w0 = 0.42
+        tot_an, tot_fac, tot_sol, tot_wb = (
+            float(np.sum(e_an)),
+            float(np.sum(e_fac)),
+            float(np.sum(e_sol)),
+            float(np.sum(e_wb)),
+        )
+        ax_ov_l.bar(x0, [tot_an], width=w0, label="Analyze", color="C0")
+        ax_ov_l.bar(
+            x0, [tot_fac], width=w0, bottom=[tot_an], label="Factorize", color="C1"
+        )
+        ax_ov_l.bar(
+            x0,
+            [tot_sol],
+            width=w0,
+            bottom=[tot_an + tot_fac],
+            label="GMRES Solve",
+            color="C2",
+        )
+        if has_wb:
+            ax_ov_l.bar(
+                x0,
+                [tot_wb],
+                width=w0,
+                bottom=[tot_an + tot_fac + tot_sol],
                 label="Woodbury",
                 color="C4",
             )
-        totals = an + fac + sol + wb
-        for xi, tot in zip(x, totals):
-            ax.text(
-                xi,
-                tot,
-                f"{tot:.3f}s",
-                ha="center",
-                va="bottom",
-                fontsize=8,
+        tot_all = tot_an + tot_fac + tot_sol + tot_wb
+        ax_ov_l.text(
+            0.0,
+            tot_all,
+            f"{tot_all:.2f}s",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+        ax_ov_l.set_xticks([0.0])
+        ax_ov_l.set_xticklabels(["Total"], fontsize=8.5)
+        ax_ov_l.set_xlim(-0.55, 0.55)
+        ax_ov_l.set_ylabel("Wall time (s)")
+        ax_ov_l.set_title("Overall — Total across energies")
+        ax_ov_l.set_ylim(bottom=0, top=max(tot_all * 1.18, 1e-6))
+        ax_ov_l.grid(axis="y")
+
+        xe = np.arange(len(energies_single), dtype=float)
+        we = 0.55
+        ax_ov_r.bar(xe, e_an, width=we, label="Analyze", color="C0")
+        ax_ov_r.bar(xe, e_fac, width=we, bottom=e_an, label="Factorize", color="C1")
+        ax_ov_r.bar(
+            xe, e_sol, width=we, bottom=e_an + e_fac, label="GMRES Solve", color="C2"
+        )
+        if has_wb:
+            ax_ov_r.bar(
+                xe,
+                e_wb,
+                width=we,
+                bottom=e_an + e_fac + e_sol,
+                label="Woodbury",
+                color="C4",
             )
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels, rotation=20, ha="right")
-        ax.set_ylabel("Wall time (s)")
-        ax.set_title(subtitle)
-        ax.set_ylim(bottom=0, top=max(float(np.max(totals)) * 1.15, 1e-6))
-        ax.grid(axis="y")
-        ax.legend()
+        e_tots = e_an + e_fac + e_sol + e_wb
+        for xi, tot in zip(xe, e_tots):
+            ax_ov_r.text(xi, tot, f"{tot:.2f}s", ha="center", va="bottom", fontsize=8.0)
+        ax_ov_r.set_xticks(xe)
+        ax_ov_r.set_xticklabels([f"{e:.2f} eV" for e in energies_single], fontsize=8.5)
+        ax_ov_r.set_ylabel("Wall time (s)")
+        ax_ov_r.set_title("Overall — Per energy")
+        ax_ov_r.set_ylim(bottom=0, top=max(float(np.max(e_tots)) * 1.18, 1e-6))
+        ax_ov_r.grid(axis="y")
+        ax_ov_r.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.5)
+    else:
+        x = np.arange(len(labels))
+        tot_an = np.zeros(len(labels), dtype=float)
+        tot_fac = np.zeros(len(labels), dtype=float)
+        tot_sol = np.zeros(len(labels), dtype=float)
+        tot_wb = np.zeros(len(labels), dtype=float)
+        mean_an = np.zeros(len(labels), dtype=float)
+        mean_fac = np.zeros(len(labels), dtype=float)
+        mean_sol = np.zeros(len(labels), dtype=float)
+        mean_wb = np.zeros(len(labels), dtype=float)
+
+        for idx, label in enumerate(labels):
+            energies, by_energy = _aggregate_by_energy(groups_by_label[label])
+            e_an = [
+                float(np.mean([r["t_analyze"] for r in by_energy[e]])) for e in energies
+            ]
+            e_fac = [
+                float(np.mean([r["t_factorize"] for r in by_energy[e]]))
+                for e in energies
+            ]
+            e_sol = [
+                float(np.mean([r["t_solve"] for r in by_energy[e]])) for e in energies
+            ]
+            e_wb = [
+                float(np.mean([r.get("t_woodbury", 0.0) for r in by_energy[e]]))
+                for e in energies
+            ]
+            analyzed_an = [
+                float(
+                    np.mean([r["t_analyze"] for r in by_energy[e] if r["reanalyzed"]])
+                )
+                for e in energies
+                if any(r["reanalyzed"] for r in by_energy[e])
+            ]
+            tot_an[idx] = float(np.sum(e_an))
+            tot_fac[idx] = float(np.sum(e_fac))
+            tot_sol[idx] = float(np.sum(e_sol))
+            tot_wb[idx] = float(np.sum(e_wb))
+            mean_an[idx] = float(np.mean(analyzed_an)) if analyzed_an else 0.0
+            mean_fac[idx] = float(np.mean(e_fac)) if e_fac else 0.0
+            mean_sol[idx] = float(np.mean(e_sol)) if e_sol else 0.0
+            mean_wb[idx] = float(np.mean(e_wb)) if e_wb else 0.0
+
+        width = min(0.6, 0.8 / max(1, len(labels) / 3))
+        for ax, (an, fac, sol, wb), subtitle in (
+            (
+                ax_ov_l,
+                (tot_an, tot_fac, tot_sol, tot_wb),
+                "Overall — Total across energies",
+            ),
+            (
+                ax_ov_r,
+                (mean_an, mean_fac, mean_sol, mean_wb),
+                "Overall — Mean per phase (analyzed / energy)",
+            ),
+        ):
+            ax.bar(x, an, width=width, label="Analyze", color="C0")
+            ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
+            ax.bar(
+                x, sol, width=width, bottom=an + fac, label="GMRES Solve", color="C2"
+            )
+            if np.any(wb > 0.0):
+                ax.bar(
+                    x,
+                    wb,
+                    width=width,
+                    bottom=an + fac + sol,
+                    label="Woodbury",
+                    color="C4",
+                )
+            totals = an + fac + sol + wb
+            for xi, tot in zip(x, totals):
+                ax.text(xi, tot, f"{tot:.2f}s", ha="center", va="bottom", fontsize=8)
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=18, ha="right", fontsize=7.5)
+            ax.set_ylabel("Wall time (s)")
+            ax.set_title(subtitle)
+            ax.set_ylim(bottom=0, top=max(float(np.max(totals)) * 1.18, 1e-6))
+            ax.grid(axis="y")
+        ax_ov_r.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.5)
+
+    next_row = 1
+    crit_hint = " (critical-path rank)" if multi_rank else ""
+
+    # ---- Row 1: Factorization Sub-Phase Breakdown ----
+    if has_fac_bd:
+        ax_fl, ax_fr = axes_grid[next_row, 0], axes_grid[next_row, 1]
+        next_row += 1
+        if single_config:
+            n_ranks = groups_by_label[labels[0]][0]["n_ranks"]
+            per_e_vals: list[dict[str, tuple[float, float, float]]] = []
+            per_e_ann: list[str] = []
+            tot_dict: dict[str, tuple[float, float, float]] = {
+                k: (0.0, 0.0, 0.0) for k, _, _ in _FAC_SEGMENTS
+            }
+            tot_flops = 0.0
+            tot_time = 0.0
+            has_any_flops = False
+
+            for e in energies_single:
+                erows = by_energy_single[e]
+                ed: dict[str, tuple[float, float, float]] = {}
+                for k, _, _ in _FAC_SEGMENTS:
+                    tr = _mean_triplet_for_rows(erows, k)
+                    ed[k] = tr
+                    prev = tot_dict[k]
+                    tot_dict[k] = (prev[0] + tr[0], prev[1] + tr[1], prev[2] + tr[2])
+                per_e_vals.append(ed)
+                e_t = float(np.mean([r["t_factorize"] for r in erows]))
+                fl_vals = [
+                    r["flops_factorize"]
+                    for r in erows
+                    if not np.isnan(r.get("flops_factorize", float("nan")))
+                ]
+                e_fl = float(np.mean(fl_vals)) if fl_vals else float("nan")
+                if not np.isnan(e_fl):
+                    has_any_flops = True
+                    tot_flops += e_fl
+                tot_time += e_t
+                per_e_ann.append(_fmt_tflops_note(e_fl, e_t, n_ranks))
+
+            tot_ann = [
+                _fmt_tflops_note(
+                    tot_flops if has_any_flops else float("nan"), tot_time, n_ranks
+                )
+            ]
+            _draw_critical_path_stacked_bars(
+                ax_fl,
+                group_labels=["Total"],
+                segment_defs=_FAC_SEGMENTS,
+                values_by_group=[tot_dict],
+                multi_rank=multi_rank,
+                mean_marker_mode="total",
+                mean_marker_label="Mean rank total",
+                max_annotations=tot_ann,
+            )
+            ax_fl.set_title("Factorize — Total across energies")
+
+            _draw_critical_path_stacked_bars(
+                ax_fr,
+                group_labels=[f"{e:.2f} eV" for e in energies_single],
+                segment_defs=_FAC_SEGMENTS,
+                values_by_group=per_e_vals,
+                multi_rank=multi_rank,
+                mean_marker_mode="total",
+                mean_marker_label="Mean rank total",
+                max_annotations=per_e_ann,
+            )
+            ax_fr.set_title(f"Factorize — Per energy{crit_hint}")
+            ax_fr.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.0)
+        else:
+            tot_groups: list[dict[str, tuple[float, float, float]]] = []
+            mean_groups: list[dict[str, tuple[float, float, float]]] = []
+            tot_anns: list[str] = []
+            mean_anns: list[str] = []
+            for label in labels:
+                energies, by_energy = _aggregate_by_energy(groups_by_label[label])
+                n_ranks = groups_by_label[label][0]["n_ranks"]
+                td = {k: (0.0, 0.0, 0.0) for k, _, _ in _FAC_SEGMENTS}
+                t_sum = 0.0
+                fl_sum = 0.0
+                has_fl = False
+                for e in energies:
+                    erows = by_energy[e]
+                    for k, _, _ in _FAC_SEGMENTS:
+                        tr = _mean_triplet_for_rows(erows, k)
+                        prev = td[k]
+                        td[k] = (prev[0] + tr[0], prev[1] + tr[1], prev[2] + tr[2])
+                    t_sum += float(np.mean([r["t_factorize"] for r in erows]))
+                    flv = [
+                        r["flops_factorize"]
+                        for r in erows
+                        if not np.isnan(r.get("flops_factorize", float("nan")))
+                    ]
+                    if flv:
+                        has_fl = True
+                        fl_sum += float(np.mean(flv))
+                n_e = max(1, len(energies))
+                md = {k: (v[0] / n_e, v[1] / n_e, v[2] / n_e) for k, v in td.items()}
+                tot_groups.append(td)
+                mean_groups.append(md)
+                note = _fmt_tflops_note(
+                    fl_sum if has_fl else float("nan"), t_sum, n_ranks
+                )
+                tot_anns.append(note)
+                mean_anns.append(note)
+
+            _draw_critical_path_stacked_bars(
+                ax_fl,
+                group_labels=labels,
+                segment_defs=_FAC_SEGMENTS,
+                values_by_group=tot_groups,
+                multi_rank=multi_rank,
+                mean_marker_mode="total",
+                mean_marker_label="Mean rank total",
+                max_annotations=tot_anns,
+                rotate_xticks=18.0,
+            )
+            ax_fl.set_title(f"Factorize — Total across energies{crit_hint}")
+            _draw_critical_path_stacked_bars(
+                ax_fr,
+                group_labels=labels,
+                segment_defs=_FAC_SEGMENTS,
+                values_by_group=mean_groups,
+                multi_rank=multi_rank,
+                mean_marker_mode="total",
+                mean_marker_label="Mean rank total",
+                max_annotations=mean_anns,
+                rotate_xticks=18.0,
+            )
+            ax_fr.set_title(f"Factorize — Mean per energy{crit_hint}")
+            ax_fr.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.0)
+
+    # ---- Row 2: GMRES Solve Sub-Phase Breakdown ----
+    if has_sol_bd:
+        ax_sl, ax_sr = axes_grid[next_row, 0], axes_grid[next_row, 1]
+        if single_config:
+            n_ranks = groups_by_label[labels[0]][0]["n_ranks"]
+            per_e_vals = []
+            per_e_ann = []
+            tot_dict = {k: (0.0, 0.0, 0.0) for k, _, _ in _SOL_SEGMENTS}
+            tot_flops = 0.0
+            tot_time = 0.0
+            has_any_flops = False
+
+            for e in energies_single:
+                erows = by_energy_single[e]
+                ed = {}
+                for k, _, _ in _SOL_SEGMENTS:
+                    tr = _mean_triplet_for_rows(erows, k)
+                    ed[k] = tr
+                    prev = tot_dict[k]
+                    tot_dict[k] = (prev[0] + tr[0], prev[1] + tr[1], prev[2] + tr[2])
+                per_e_vals.append(ed)
+                e_t = float(np.mean([r["t_solve"] for r in erows]))
+                fl_vals = [
+                    r["flops_solve"]
+                    for r in erows
+                    if not np.isnan(r.get("flops_solve", float("nan")))
+                ]
+                e_fl = float(np.mean(fl_vals)) if fl_vals else float("nan")
+                if not np.isnan(e_fl):
+                    has_any_flops = True
+                    tot_flops += e_fl
+                tot_time += e_t
+                per_e_ann.append(_fmt_tflops_note(e_fl, e_t, n_ranks))
+
+            tot_ann = [
+                _fmt_tflops_note(
+                    tot_flops if has_any_flops else float("nan"), tot_time, n_ranks
+                )
+            ]
+            _draw_critical_path_stacked_bars(
+                ax_sl,
+                group_labels=["Total"],
+                segment_defs=_SOL_SEGMENTS,
+                values_by_group=[tot_dict],
+                multi_rank=multi_rank,
+                mean_marker_mode="first_segment",
+                mean_marker_label="Mean rank subdomain solve",
+                max_annotations=tot_ann,
+            )
+            ax_sl.set_title("GMRES Solve — Total across energies")
+
+            _draw_critical_path_stacked_bars(
+                ax_sr,
+                group_labels=[f"{e:.2f} eV" for e in energies_single],
+                segment_defs=_SOL_SEGMENTS,
+                values_by_group=per_e_vals,
+                multi_rank=multi_rank,
+                mean_marker_mode="first_segment",
+                mean_marker_label="Mean rank subdomain solve",
+                max_annotations=per_e_ann,
+            )
+            ax_sr.set_title(f"GMRES Solve — Per energy{crit_hint}")
+            ax_sr.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.0)
+        else:
+            tot_groups = []
+            mean_groups = []
+            tot_anns = []
+            mean_anns = []
+            for label in labels:
+                energies, by_energy = _aggregate_by_energy(groups_by_label[label])
+                n_ranks = groups_by_label[label][0]["n_ranks"]
+                td = {k: (0.0, 0.0, 0.0) for k, _, _ in _SOL_SEGMENTS}
+                t_sum = 0.0
+                fl_sum = 0.0
+                has_fl = False
+                for e in energies:
+                    erows = by_energy[e]
+                    for k, _, _ in _SOL_SEGMENTS:
+                        tr = _mean_triplet_for_rows(erows, k)
+                        prev = td[k]
+                        td[k] = (prev[0] + tr[0], prev[1] + tr[1], prev[2] + tr[2])
+                    t_sum += float(np.mean([r["t_solve"] for r in erows]))
+                    flv = [
+                        r["flops_solve"]
+                        for r in erows
+                        if not np.isnan(r.get("flops_solve", float("nan")))
+                    ]
+                    if flv:
+                        has_fl = True
+                        fl_sum += float(np.mean(flv))
+                n_e = max(1, len(energies))
+                md = {k: (v[0] / n_e, v[1] / n_e, v[2] / n_e) for k, v in td.items()}
+                tot_groups.append(td)
+                mean_groups.append(md)
+                note = _fmt_tflops_note(
+                    fl_sum if has_fl else float("nan"), t_sum, n_ranks
+                )
+                tot_anns.append(note)
+                mean_anns.append(note)
+
+            _draw_critical_path_stacked_bars(
+                ax_sl,
+                group_labels=labels,
+                segment_defs=_SOL_SEGMENTS,
+                values_by_group=tot_groups,
+                multi_rank=multi_rank,
+                mean_marker_mode="first_segment",
+                mean_marker_label="Mean rank subdomain solve",
+                max_annotations=tot_anns,
+                rotate_xticks=18.0,
+            )
+            ax_sl.set_title(f"GMRES Solve — Total across energies{crit_hint}")
+            _draw_critical_path_stacked_bars(
+                ax_sr,
+                group_labels=labels,
+                segment_defs=_SOL_SEGMENTS,
+                values_by_group=mean_groups,
+                multi_rank=multi_rank,
+                mean_marker_mode="first_segment",
+                mean_marker_label="Mean rank subdomain solve",
+                max_annotations=mean_anns,
+                rotate_xticks=18.0,
+            )
+            ax_sr.set_title(f"GMRES Solve — Mean per energy{crit_hint}")
+            ax_sr.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.0)
 
     _finalize_figure(fig, output_path, title=title, settings=settings)
 
@@ -1218,15 +1834,47 @@ def plot_direct_phase_breakdown(
     )
 
     width = min(0.6, 0.8 / max(1, len(labels) / 3))
-    fig, axes = plt.subplots(1, 2, figsize=(max(9.0, 2.2 * len(labels) + 4.0), 5.0))
+    fig, axes = plt.subplots(1, 2, figsize=(max(10.0, 2.2 * len(labels) + 4.5), 5.0))
 
-    for ax, (an, fac, sol, wb), subtitle in (
-        (axes[0], (tot_an, tot_fac, tot_sol, tot_wb), "Total across energies"),
+    tf_notes: list[str] = []
+    for k in labels:
+        grp = groups_by_label[k]
+        fl_f = [
+            r["flops_factorize"]
+            for r in grp
+            if not np.isnan(r.get("flops_factorize", float("nan")))
+        ]
+        fl_s = [
+            r["flops_solve"]
+            for r in grp
+            if not np.isnan(r.get("flops_solve", float("nan")))
+        ]
+        tf_f = (
+            sum(fl_f) / (sum(r["t_factorize"] for r in grp) * 1e12)
+            if fl_f and sum(r["t_factorize"] for r in grp) > 0
+            else float("nan")
+        )
+        tf_s = (
+            sum(fl_s) / (sum(r["t_solve"] for r in grp) * 1e12)
+            if fl_s and sum(r["t_solve"] for r in grp) > 0
+            else float("nan")
+        )
+        parts = []
+        if not np.isnan(tf_f):
+            parts.append(f"fac {tf_f:.2f}")
+        if not np.isnan(tf_s):
+            parts.append(f"sol {tf_s:.2f}")
+        tf_notes.append(f"\n({', '.join(parts)} TF/s)" if parts else "")
+
+    for ax_idx, (ax, (an, fac, sol, wb), subtitle) in enumerate(
         (
-            axes[1],
-            (mean_an, mean_fac, mean_sol, mean_wb),
-            "Mean per phase (analyzed / energy)",
-        ),
+            (axes[0], (tot_an, tot_fac, tot_sol, tot_wb), "Total across energies"),
+            (
+                axes[1],
+                (mean_an, mean_fac, mean_sol, mean_wb),
+                "Mean per phase (analyzed / energy)",
+            ),
+        )
     ):
         ax.bar(x, an, width=width, label="Analyze", color="C0")
         ax.bar(x, fac, width=width, bottom=an, label="Factorize", color="C1")
@@ -1241,11 +1889,11 @@ def plot_direct_phase_breakdown(
                 color="C4",
             )
         totals = an + fac + sol + wb
-        for xi, tot in zip(x, totals):
+        for xi, tot, note in zip(x, totals, tf_notes):
             ax.text(
                 xi,
                 tot,
-                f"{tot:.3f}s",
+                f"{tot:.3f}s{note if ax_idx == 0 else ''}",
                 ha="center",
                 va="bottom",
                 fontsize=8,
@@ -1254,9 +1902,9 @@ def plot_direct_phase_breakdown(
         ax.set_xticklabels(labels, rotation=20, ha="right")
         ax.set_ylabel("Wall time (s)")
         ax.set_title(subtitle)
-        ax.set_ylim(bottom=0, top=max(float(np.max(totals)) * 1.15, 1e-6))
+        ax.set_ylim(bottom=0, top=max(float(np.max(totals)) * 1.24, 1e-6))
         ax.grid(axis="y")
-        ax.legend()
+    axes[1].legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.5)
 
     _finalize_figure(fig, output_path, title=title, settings=settings)
 

@@ -338,6 +338,214 @@ def infer_partitions(
     return (partitions[0], partitions[1], partitions[2])
 
 
+def format_triplet(vals: tuple[float, float, float] | None) -> str:
+    """Formats a ``(min, mean, max)`` float triplet as ``'min;mean;max'``."""
+    if vals is None or any(np.isnan(v) for v in vals):
+        return ""
+    return f"{vals[0]:.6f};{vals[1]:.6f};{vals[2]:.6f}"
+
+
+def _gather_rank_matrix(
+    local_vec: np.ndarray, subcomm: _SubCommunicator | None
+) -> np.ndarray:
+    """All-gathers a 1D float64 vector of length ``k`` into shape ``(n_ranks, k)``."""
+    vec = np.ascontiguousarray(local_vec, dtype=np.float64)
+    if subcomm is None or subcomm.size == 1:
+        return vec[None, :]
+    gathered = np.empty(subcomm.size * vec.size, dtype=np.float64)
+    subcomm.all_gather(vec, gathered, backend="device_mpi")
+    return gathered.reshape(subcomm.size, vec.size)
+
+
+@dataclass
+class FactorizeBreakdown:
+    """Per-rank ``(min, mean, max)`` sub-phase timing breakdown for Schwarz factorize."""
+
+    has_data: bool = False
+    redistribute: tuple[float, float, float] | None = None
+    extract: tuple[float, float, float] | None = None
+    cudss: tuple[float, float, float] | None = None
+    woodbury_w: tuple[float, float, float] | None = None
+    woodbury_lu: tuple[float, float, float] | None = None
+    other: tuple[float, float, float] | None = None
+    total: tuple[float, float, float] | None = None
+
+    def to_csv_fields(self) -> dict[str, str]:
+        return {
+            "t_fac_redistribute": format_triplet(self.redistribute),
+            "t_fac_extract": format_triplet(self.extract),
+            "t_fac_cudss": format_triplet(self.cudss),
+            "t_fac_woodbury_w": format_triplet(self.woodbury_w),
+            "t_fac_woodbury_lu": format_triplet(self.woodbury_lu),
+            "t_fac_other": format_triplet(self.other),
+            "t_fac_total_stats": format_triplet(self.total),
+        }
+
+
+@dataclass
+class SolveBreakdown:
+    """Per-rank ``(min, mean, max)`` sub-phase timing breakdown for Block GMRES solve."""
+
+    has_data: bool = False
+    cudss: tuple[float, float, float] | None = None
+    woodbury: tuple[float, float, float] | None = None
+    comm: tuple[float, float, float] | None = None
+    matvec: tuple[float, float, float] | None = None
+    ortho: tuple[float, float, float] | None = None
+    lstsq: tuple[float, float, float] | None = None
+    reconstruct: tuple[float, float, float] | None = None
+    other: tuple[float, float, float] | None = None
+
+    def to_csv_fields(self) -> dict[str, str]:
+        return {
+            "t_sol_cudss": format_triplet(self.cudss),
+            "t_sol_woodbury": format_triplet(self.woodbury),
+            "t_sol_comm": format_triplet(self.comm),
+            "t_sol_matvec": format_triplet(self.matvec),
+            "t_sol_ortho": format_triplet(self.ortho),
+            "t_sol_lstsq": format_triplet(self.lstsq),
+            "t_sol_reconstruct": format_triplet(self.reconstruct),
+            "t_sol_other": format_triplet(self.other),
+        }
+
+
+def extract_factorize_breakdown(
+    events: list[tuple],
+    t_factorize: float,
+    subcomm: _SubCommunicator | None = None,
+) -> FactorizeBreakdown:
+    """Extracts ``(min, mean, max)`` rank sub-phase timings summing to ``t_factorize``."""
+    t_red = 0.0
+    t_ext = 0.0
+    t_cudss = 0.0
+    t_wb_w = 0.0
+    t_wb_lu = 0.0
+    t_local_fac = 0.0
+
+    for _ts, _depth, label, call_time, _after in events:
+        if label == "DomainRedistributor: redistribute_matrix":
+            t_red += float(call_time)
+        elif label == "SchwarzPreconditioner: extract_submatrices":
+            t_ext += float(call_time)
+        elif label in ("cuDSS: factorization", "SuperLU: factorization"):
+            t_cudss += float(call_time)
+        elif label == "WoodburySolver: compute_w_vw":
+            t_wb_w += float(call_time)
+        elif label == "WoodburySolver: capacitance_lu":
+            t_wb_lu += float(call_time)
+        elif label == "SchwarzPreconditioner: factorize":
+            t_local_fac += float(call_time)
+
+    local_vec = np.array(
+        [t_red, t_ext, t_cudss, t_wb_w, t_wb_lu, t_local_fac], dtype=np.float64
+    )
+    mat = _gather_rank_matrix(local_vec, subcomm)
+
+    # Require at least one sub-phase timer to be populated (e.g. debug profiling).
+    if float(np.max(mat[:, :5])) <= 0.0:
+        return FactorizeBreakdown(has_data=False)
+
+    totals = mat[:, 5].copy()
+    sub_sums = np.sum(mat[:, :5], axis=1)
+    totals = np.maximum(totals, sub_sums)
+
+    r_min = int(np.argmin(totals))
+    r_max = int(np.argmax(totals))
+
+    mean_sub = np.mean(mat[:, :5], axis=0)
+    mean_tot = float(np.mean(totals))
+    min_tot = float(totals[r_min])
+    max_tot = float(t_factorize)
+
+    min_other = max(0.0, min_tot - float(np.sum(mat[r_min, :5])))
+    mean_other = max(0.0, mean_tot - float(np.sum(mean_sub)))
+    max_other = max(0.0, max_tot - float(np.sum(mat[r_max, :5])))
+
+    def _trip(col: int) -> tuple[float, float, float]:
+        return (float(mat[r_min, col]), float(mean_sub[col]), float(mat[r_max, col]))
+
+    return FactorizeBreakdown(
+        has_data=True,
+        redistribute=_trip(0),
+        extract=_trip(1),
+        cudss=_trip(2),
+        woodbury_w=_trip(3),
+        woodbury_lu=_trip(4),
+        other=(min_other, mean_other, max_other),
+        total=(min_tot, mean_tot, max_tot),
+    )
+
+
+def extract_solve_breakdown(
+    events: list[tuple],
+    t_solve: float,
+    subcomm: _SubCommunicator | None = None,
+) -> SolveBreakdown:
+    """Extracts ``(min, mean, max)`` rank sub-phase timings summing to ``t_solve``."""
+    t_cudss = 0.0
+    t_wb_total = 0.0
+    t_comm = 0.0
+    t_matvec = 0.0
+    t_ortho = 0.0
+    t_lstsq = 0.0
+    t_recon = 0.0
+
+    for _ts, _depth, label, call_time, _after in events:
+        if label in ("cuDSS: solve", "SuperLU: solve"):
+            t_cudss += float(call_time)
+        elif label == "WoodburySolver: solve":
+            t_wb_total += float(call_time)
+        elif label in (
+            "DomainRedistributor: gather_to_local",
+            "DomainRedistributor: scatter_from_local",
+        ):
+            t_comm += float(call_time)
+        elif label == "BlockGMRES: apply_a":
+            t_matvec += float(call_time)
+        elif label == "BlockGMRES: orthogonalize":
+            t_ortho += float(call_time)
+        elif label == "BlockGMRES: lstsq":
+            t_lstsq += float(call_time)
+        elif label == "BlockGMRES: linear_comb":
+            t_recon += float(call_time)
+
+    t_wb = max(0.0, t_wb_total - t_cudss)
+    local_vec = np.array(
+        [t_cudss, t_wb, t_comm, t_matvec, t_ortho, t_lstsq, t_recon],
+        dtype=np.float64,
+    )
+    mat = _gather_rank_matrix(local_vec, subcomm)
+
+    if float(np.max(mat)) <= 0.0:
+        return SolveBreakdown(has_data=False)
+
+    # Select fastest-compute and bottleneck-compute ranks by subdomain solve time.
+    # On the bottleneck rank, communication wait is minimized and compute reflects
+    # the true critical path.
+    r_min = int(np.argmin(mat[:, 0]))
+    r_max = int(np.argmax(mat[:, 0]))
+    mean_sub = np.mean(mat, axis=0)
+
+    min_other = max(0.0, float(t_solve) - float(np.sum(mat[r_min])))
+    mean_other = max(0.0, float(t_solve) - float(np.sum(mean_sub)))
+    max_other = max(0.0, float(t_solve) - float(np.sum(mat[r_max])))
+
+    def _trip(col: int) -> tuple[float, float, float]:
+        return (float(mat[r_min, col]), float(mean_sub[col]), float(mat[r_max, col]))
+
+    return SolveBreakdown(
+        has_data=True,
+        cudss=_trip(0),
+        woodbury=_trip(1),
+        comm=_trip(2),
+        matvec=_trip(3),
+        ortho=_trip(4),
+        lstsq=_trip(5),
+        reconstruct=_trip(6),
+        other=(min_other, mean_other, max_other),
+    )
+
+
 @dataclass
 class SolveResult:
     """Metrics recorded for a single energy point GMRES solve."""
@@ -376,6 +584,7 @@ class SolveResult:
     mem_solve_device_peak_per_rank: list[int] = field(default_factory=list)
     mem_woodbury_recover_peak_per_rank: list[int] = field(default_factory=list)
     mem_woodbury_recover_device_peak_per_rank: list[int] = field(default_factory=list)
+    solve_breakdown: SolveBreakdown = field(default_factory=SolveBreakdown)
 
 
 @dataclass
@@ -455,6 +664,29 @@ class BenchmarkRow:
     mem_peak_pool_per_rank_gib: str = ""
     mem_peak_device_per_rank_gib: str = ""
     mem_after_factor_per_rank_gib: str = ""
+    # Sub-phase timing breakdowns ("min;mean;max" across ranks, seconds)
+    t_fac_redistribute: str = ""
+    t_fac_extract: str = ""
+    t_fac_cudss: str = ""
+    t_fac_woodbury_w: str = ""
+    t_fac_woodbury_lu: str = ""
+    t_fac_other: str = ""
+    t_fac_total_stats: str = ""
+    t_sol_cudss: str = ""
+    t_sol_woodbury: str = ""
+    t_sol_comm: str = ""
+    t_sol_matvec: str = ""
+    t_sol_ortho: str = ""
+    t_sol_lstsq: str = ""
+    t_sol_reconstruct: str = ""
+    t_sol_other: str = ""
+    # Algorithmic FLOPs & aggregate TFlop/s (across all GPUs)
+    flops_factorize: float = float("nan")
+    flops_factorize_cudss: float = float("nan")
+    flops_solve: float = float("nan")
+    tflops_factorize: float = float("nan")
+    tflops_factorize_cudss: float = float("nan")
+    tflops_solve: float = float("nan")
 
 
 CSV_FIELDNAMES = [f.name for f in fields(BenchmarkRow)]
@@ -599,6 +831,11 @@ class DirectBenchmarkRow:
     mem_peak_pool_per_rank_gib: str = ""
     mem_peak_device_per_rank_gib: str = ""
     mem_after_factor_per_rank_gib: str = ""
+    # Algorithmic FLOPs & aggregate TFlop/s (across all GPUs)
+    flops_factorize: float = float("nan")
+    flops_solve: float = float("nan")
+    tflops_factorize: float = float("nan")
+    tflops_solve: float = float("nan")
 
 
 DIRECT_CSV_FIELDNAMES = [f.name for f in fields(DirectBenchmarkRow)]
@@ -867,6 +1104,7 @@ def solve_energy_point(
     n_cols = int(rhs.shape[1])
 
     sync_and_barrier(subcomm)
+    solve_ev_start = len(profiler.eventlog) if profiler is not None else 0
     t1 = time.perf_counter()
     with track_phase_memory(subcomm, enable_hook=track_memory) as mem_solve:
         if rhs_groups is None:
@@ -958,6 +1196,11 @@ def solve_energy_point(
             history = None
     sync_and_barrier(subcomm)
     t_solve = max_time_across_ranks(time.perf_counter() - t1, subcomm)
+    solve_breakdown = (
+        extract_solve_breakdown(profiler.eventlog[solve_ev_start:], t_solve, subcomm)
+        if profiler is not None
+        else SolveBreakdown()
+    )
 
     if log_memory:
         print_memory_usage(
@@ -1092,4 +1335,5 @@ def solve_energy_point(
         mem_solve_device_peak_per_rank=solve_stats.device_peak_per_rank,
         mem_woodbury_recover_peak_per_rank=wb_pool_ranks,
         mem_woodbury_recover_device_peak_per_rank=wb_dev_ranks,
+        solve_breakdown=solve_breakdown,
     )
