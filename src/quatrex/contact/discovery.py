@@ -6,8 +6,9 @@ import itertools
 
 import numpy as np
 
-from qttools import NDArray, sparse
+from qttools import NDArray, sparse, xp
 from qttools.comm import comm
+from qttools.datastructures.dcsx import DCSX
 from quatrex.core.config import ContactConfig, DeviceConfig
 
 
@@ -424,17 +425,18 @@ def _init_orbitals_transverse(
 
 
 def _residual_coupling(
-    hamiltonian: sparse.spmatrix,
+    hamiltonian: sparse.spmatrix | DCSX,
     origin_orbital_indices: NDArray,
     residual_orbitals: NDArray,
-) -> bool:
+) -> int:
     """Checks if there is residual coupling between the orbitals in
     the contact and the full device.
 
     Parameters
     ----------
-    hamiltonian : sparse.spmatrix
-        The Hamiltonian matrix of the device.
+    hamiltonian : sparse.spmatrix | DCSX
+        The Hamiltonian matrix of the device (either a global sparse
+        matrix or a row-distributed `DCSX` matrix).
     origin_orbital_indices : NDArray
         The orbital indices of the contact unit cell.
     residual_orbitals : NDArray
@@ -443,10 +445,39 @@ def _residual_coupling(
 
     Returns
     -------
-    bool
-        True if there is residual coupling, False otherwise.
+    int
+        Number of nonzero coupling entries between the contact origin
+        and the residual device orbitals.
 
     """
+    if isinstance(hamiltonian, DCSX):
+        row_start = int(hamiltonian.row_offsets[comm.block.rank])
+        row_end = int(hamiltonian.row_offsets[comm.block.rank + 1])
+        num_orbitals = int(hamiltonian.row_offsets[-1])
+
+        origin_mask = xp.zeros(num_orbitals, dtype=bool)
+        origin_mask[xp.asarray(origin_orbital_indices)] = True
+        residual_mask = xp.zeros(num_orbitals, dtype=bool)
+        residual_mask[xp.asarray(residual_orbitals)] = True
+
+        local_origin_rows = origin_mask[row_start:row_end]
+        local_residual_rows = residual_mask[row_start:row_end]
+
+        local_count = int(
+            xp.count_nonzero(
+                local_origin_rows[hamiltonian.row_ind]
+                & residual_mask[hamiltonian.col_ind]
+            )
+        ) + int(
+            xp.count_nonzero(
+                local_residual_rows[hamiltonian.row_ind]
+                & origin_mask[hamiltonian.col_ind]
+            )
+        )
+        local_buf = np.array([local_count], dtype=np.int64)
+        global_buf = np.zeros(1, dtype=np.int64)
+        comm.block.all_reduce(local_buf, global_buf, op="sum", backend="device_mpi")
+        return int(global_buf[0])
 
     return (
         hamiltonian[origin_orbital_indices, :][:, residual_orbitals].nnz
@@ -455,7 +486,7 @@ def _residual_coupling(
 
 
 def _init_orbital_indices(
-    hamiltonian: sparse.spmatrix,
+    hamiltonian: sparse.spmatrix | DCSX,
     atom_coordinates: NDArray,
     atomic_species: NDArray,
     orbital_offsets: NDArray,
@@ -521,7 +552,12 @@ def _init_orbital_indices(
     # for each periodic repetition in transverse directions
     unit_cell_orbital_indices = {}
 
-    residual_orbitals = np.arange(hamiltonian.shape[0])
+    num_orbitals = (
+        int(hamiltonian.row_offsets[-1])
+        if isinstance(hamiltonian, DCSX)
+        else hamiltonian.shape[0]
+    )
+    residual_orbitals = np.arange(num_orbitals)
     residual_orbitals_old = residual_orbitals.copy()
 
     # First initialize all orbital indices
@@ -565,7 +601,7 @@ def _init_orbital_indices(
 
 
 def real_space_discovery(
-    hamiltonian: sparse.spmatrix,
+    hamiltonian: sparse.spmatrix | DCSX,
     atomic_species: NDArray,
     atom_coordinates: NDArray,
     orbital_offsets: NDArray,

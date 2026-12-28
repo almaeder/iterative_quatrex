@@ -2,9 +2,14 @@
 
 import numpy as np
 import pytest
+import scipy.sparse as sps
 
-from qttools import NDArray, xp
+from qttools import NDArray, sparse, xp
+from qttools.comm import comm
+from qttools.datastructures.dcsx import DCSX
 from qttools.toeplitz.toeplitz import construct_transport_cell
+from qttools.utils.mpi_utils import get_section_sizes
+from quatrex.contact.discovery import _residual_coupling
 from quatrex.device.inputs import _expand_tight_binding_matrix, create_coordinate_grid
 
 
@@ -208,3 +213,42 @@ def test_expand_tight_binding_matrix(
                         assert xp.allclose(
                             h_upper[block_slice][row_unit_slice, col_unit_slice], 1
                         )
+
+
+def _check_residual_coupling_dcsx():
+    """Helper verifying `_residual_coupling` on distributed DCSX vs global CSR."""
+    comm.configure(block_comm_size=comm.size, override=True)
+    rng = np.random.default_rng(123)
+    n = 24
+    raw = sps.random(n, n, density=0.25, format="csr", random_state=rng)
+    mat_global_cpu = sps.triu(raw + raw.T, format="csr")
+
+    section_sizes, _ = get_section_sizes(n, comm.block.size)
+    row_offsets = np.cumsum([0] + section_sizes)
+    r0 = int(row_offsets[comm.block.rank])
+    r1 = int(row_offsets[comm.block.rank + 1])
+
+    mat_global = sparse.csr_matrix(mat_global_cpu)
+    mat_local = sparse.csr_matrix(mat_global_cpu[r0:r1, :])
+    dcsx = DCSX.from_sparray(sparray=mat_local, symmetry="upper-triangular")
+
+    origin = np.array([0, 1, 2, 3], dtype=int)
+    for residual in [
+        np.arange(4, n, dtype=int),
+        np.arange(12, n, dtype=int),
+        np.array([], dtype=int),
+    ]:
+        ref = _residual_coupling(mat_global, origin, residual)
+        got = _residual_coupling(dcsx, origin, residual)
+        assert got == ref
+
+
+def test_residual_coupling_dcsx_matches_sparse():
+    """Tests that `_residual_coupling` on DCSX matches global CSR (serial)."""
+    _check_residual_coupling_dcsx()
+
+
+@pytest.mark.mpi
+def test_residual_coupling_dcsx_matches_sparse_mpi():
+    """Tests that `_residual_coupling` on distributed DCSX matches global CSR."""
+    _check_residual_coupling_dcsx()

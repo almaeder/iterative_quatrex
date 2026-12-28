@@ -831,12 +831,15 @@ if __name__ == "__main__":
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         # ),
-        Path(
-            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
-        ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        # ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
         # ),
+        Path(
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
+        ),
     ]
     energies = (
         args.energies

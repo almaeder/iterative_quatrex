@@ -9,6 +9,7 @@ import numpy as np
 from qttools import NDArray, sparse, xp
 from qttools.comm import comm
 from qttools.datastructures.dcsx import DCSX
+from qttools.utils.gpu_utils import free_mempool
 from qttools.utils.mpi_utils import get_section_sizes
 from quatrex.contact import QTBMContact
 from quatrex.core.config import QuatrexConfig
@@ -63,11 +64,9 @@ class QTBMDevice(BaseDevice):
         super().__init__(config)
 
         self.are_matrices_complex: bool = False
-        self._init_hamiltonian()
-
         self.row_offsets = self._get_row_offsets()
+        self._init_hamiltonian()
         self._add_contacts()
-        self._convert_to_dcsx()
 
     def _get_row_offsets(self) -> NDArray:
         """Computes the row offsets for distributed execution.
@@ -82,37 +81,6 @@ class QTBMDevice(BaseDevice):
             self.orbital_coordinates.shape[0], comm.block.size
         )
         return np.cumsum([0] + section_sizes)
-
-    def _convert_to_dcsx(self):
-        """Converts Hamiltonian and overlap matrices to DCSX format."""
-        # NOTE: In the first step, naively split the matrix by uniform by the number of rows.
-        # NOTE: This can not be really unified with SCBA because of the `block` requirement in SCBA.
-        # NOTE: Currently, the contacts need the full graph and thus the
-        # conversion to `DCSX` is happening not in `_init_hamiltonian`.
-        # NOTE: We know at this point `h_r` is upper diagonal.
-        for r, h_r in self.hamiltonians.items():
-            tmp = h_r[
-                self.row_offsets[comm.block.rank] : self.row_offsets[
-                    comm.block.rank + 1
-                ],
-                :,
-            ]
-            self.hamiltonians[r] = DCSX.from_sparray(
-                sparray=tmp,
-                symmetry="upper-triangular",
-            )
-
-        for r, s_r in self.overlap_matrices.items():
-            tmp = s_r[
-                self.row_offsets[comm.block.rank] : self.row_offsets[
-                    comm.block.rank + 1
-                ],
-                :,
-            ]
-            self.overlap_matrices[r] = DCSX.from_sparray(
-                sparray=tmp,
-                symmetry="upper-triangular",
-            )
 
     def _add_contacts(self):
         """Initializes and attaches contacts to the device.
@@ -157,11 +125,18 @@ class QTBMDevice(BaseDevice):
         if not (self.config.input_dir / "hamiltonian.h5").exists():
             raise ValueError("Hamiltonian matrix not found.")
 
+        row_start = int(self.row_offsets[comm.block.rank])
+        row_end = int(self.row_offsets[comm.block.rank + 1])
+        row_slice = (row_start, row_end)
+
         # NOTE: `load_matrices` enforces that all of them have the same
         # shape.
-        self.hamiltonians = load_matrices(self.config, "hamiltonian")
+        self.hamiltonians = load_matrices(
+            self.config, "hamiltonian", row_slice=row_slice
+        )
 
-        for r, h_r in self.hamiltonians.items():
+        for r in list(self.hamiltonians.keys()):
+            h_r = self.hamiltonians[r]
             # assert all hamiltonians are sparse matrices
             if not isinstance(h_r, sparse.spmatrix):
                 raise TypeError(
@@ -169,21 +144,35 @@ class QTBMDevice(BaseDevice):
                     f"Matrix type: {type(h_r)}"
                 )
 
-            self.hamiltonians[r] = sparse.csr_matrix(self.hamiltonians[r])
+            h_r = sparse.csr_matrix(h_r)
 
-            if not self.hamiltonians[r].has_canonical_format:
-                self.hamiltonians[r].sum_duplicates()
-                self.hamiltonians[r].sort_indices()
+            if not h_r.has_canonical_format:
+                h_r.sum_duplicates()
+                h_r.sort_indices()
+
+            self.hamiltonians[r] = DCSX.from_sparray(
+                sparray=h_r,
+                symmetry="upper-triangular",
+            )
+            del h_r
+        free_mempool()
 
         if (self.config.input_dir / "overlap.h5").exists():
-            self.overlap_matrices = load_matrices(self.config, "overlap")
+            self.overlap_matrices = load_matrices(
+                self.config, "overlap", row_slice=row_slice
+            )
 
-            for r, s_r in self.overlap_matrices.items():
-                if s_r.shape != self.hamiltonians[(0, 0, 0)].shape:
+            expected_shape = (
+                self.hamiltonians[(0, 0, 0)].num_rows,
+                self.hamiltonians[(0, 0, 0)].num_cols,
+            )
+            for r in list(self.overlap_matrices.keys()):
+                s_r = self.overlap_matrices[r]
+                if s_r.shape != expected_shape:
                     raise ValueError(
                         f"Overlap matrix at index {r} has incompatible "
                         "shape with Hamiltonian. Expected "
-                        f"{self.hamiltonians[(0, 0, 0)].shape}, "
+                        f"{expected_shape}, "
                         f"got {s_r.shape}."
                     )
 
@@ -193,22 +182,36 @@ class QTBMDevice(BaseDevice):
                         f"Overlap matrix at index {r} is not a sparse matrix."
                     )
 
-                self.overlap_matrices[r] = sparse.csr_matrix(self.overlap_matrices[r])
+                s_r = sparse.csr_matrix(s_r)
 
-                if not self.overlap_matrices[r].has_canonical_format:
-                    self.overlap_matrices[r].sum_duplicates()
-                    self.overlap_matrices[r].sort_indices()
+                if not s_r.has_canonical_format:
+                    s_r.sum_duplicates()
+                    s_r.sort_indices()
+
+                self.overlap_matrices[r] = DCSX.from_sparray(
+                    sparray=s_r,
+                    symmetry="upper-triangular",
+                )
+                del s_r
+            free_mempool()
 
         else:
             if comm.rank == 0:
                 warnings.warn(
                     "No overlap matrices found. Assuming identity matrix.",
                 )
+            local_rows = row_end - row_start
+            rows = xp.arange(local_rows, dtype=xp.int32)
+            cols = rows + row_start
+            data = xp.ones(local_rows, dtype=xp.float64)
+            local_eye = sparse.csr_matrix(
+                (data, (rows, cols)),
+                shape=(local_rows, self.num_orbitals),
+            )
             self.overlap_matrices = {
-                (0, 0, 0): sparse.eye(
-                    self.hamiltonians[(0, 0, 0)].shape[0],
-                    dtype=xp.float64,
-                    format="csr",
+                (0, 0, 0): DCSX.from_sparray(
+                    sparray=local_eye,
+                    symmetry="upper-triangular",
                 )
             }
 
@@ -229,11 +232,15 @@ class QTBMDevice(BaseDevice):
             )
 
         if comm.rank == 0:
+            global_shape = (
+                self.hamiltonians[(0, 0, 0)].num_cols,
+                self.hamiltonians[(0, 0, 0)].num_cols,
+            )
             print(
-                f"Loaded {len(self.hamiltonians)} Hamiltonian matrices with shape {self.hamiltonians[(0, 0, 0)].shape}",
+                f"Loaded {len(self.hamiltonians)} Hamiltonian matrices with shape {global_shape}",
                 flush=True,
             )
             print(
-                f"Loaded {len(self.overlap_matrices)} overlap matrices with shape {self.overlap_matrices[(0, 0, 0)].shape}",
+                f"Loaded {len(self.overlap_matrices)} overlap matrices with shape {global_shape}",
                 flush=True,
             )

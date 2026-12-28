@@ -13,6 +13,7 @@ from qttools import NDArray, sparse, xp
 from qttools.comm import comm
 from qttools.datastructures import DSDBSparse
 from qttools.toeplitz.toeplitz import construct_transport_cell
+from qttools.utils.hdf5_utils import load_hdf5_dict, load_hdf5_keys
 from qttools.utils.mpi_utils import distributed_load, get_section_sizes
 from quatrex.core.config import QuatrexConfig
 from quatrex.grid.kpoints import monkhorst_pack
@@ -411,10 +412,54 @@ def _create_matrix_from_unit_cells(
     return out_matrix_dict
 
 
+def _validate_hopping_coords(
+    coords: list[tuple[int, ...]] | set[tuple[int, ...]],
+    config: QuatrexConfig,
+) -> None:
+    """Validates hopping-grid coordinates loaded from a matrix HDF5 file."""
+    coord_set = set(coords)
+    if (0, 0, 0) not in coord_set:
+        raise ValueError(
+            f"Expected to find a key [0,0,0] in the matrix file, but it was not found. "
+            f"Available keys: {list(coords)}"
+        )
+
+    keys = np.array(list(coord_set))
+    max_coords = keys.max(axis=0)
+    min_coords = keys.min(axis=0)
+
+    if not np.all(np.abs(min_coords) == max_coords):
+        raise ValueError(
+            f"Expected the keys to form a complete grid with symmetric positive and negative coordinates, "
+            f"but found min_coords={min_coords} and max_coords={max_coords}."
+        )
+
+    validated_coords = {(0, 0, 0)}
+    for coord in coord_set:
+        if coord in validated_coords:
+            continue
+        opposite_coord = tuple(-c for c in coord)
+        if opposite_coord not in coord_set:
+            raise ValueError(
+                f"Expected to find the opposite coordinate {opposite_coord} for {coord} in the matrix_dict, "
+                f"but it was not found. Available keys: {list(coords)}"
+            )
+        validated_coords.update([coord, opposite_coord])
+
+    if config.device.neighbor_cell_cutoff is not None and any(
+        max_coords[i] < config.device.neighbor_cell_cutoff[i] for i in range(3)
+    ):
+        raise ValueError(
+            "Matrix contains fewer neighbor cells than requested."
+            f"({max_coords=}, {config.device.neighbor_cell_cutoff=})"
+        )
+
+
 def load_matrices(
     config: QuatrexConfig,
     matrix_name: str,
     force_complex: bool = False,
+    row_slice: tuple[int, int] | None = None,
 ):
     """Loads a Hermitian matrix from file
 
@@ -433,6 +478,12 @@ def load_matrices(
     force_complex : bool
         Whether to force the loaded matrices to be complex. If `True`,
         the loaded matrices will be cast to `xp.complex128`.
+    row_slice : tuple[int, int] | None, optional
+        If provided, only loads global rows in `[row_start, row_end)`
+        for each rank. When `config.device.construct_from_unit_cell` is
+        `False`, each rank reads only its local row slice directly from
+        HDF5 without broadcasting or transferring the full global matrix
+        to the GPU.
 
     Returns
     -------
@@ -441,69 +492,104 @@ def load_matrices(
         repetitions. It is assumed that only the upper parts are stored.
 
     """
+    path = config.input_dir / f"{matrix_name}.h5"
+    transport_ind = "abc".index(config.device.transport_direction)
+    direct_sliced_load = (
+        row_slice is not None and not config.device.construct_from_unit_cell
+    )
 
-    # load the matrices
-    matrix_dict = distributed_load(config.input_dir / f"{matrix_name}.h5")
+    if direct_sliced_load:
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
 
-    if (0, 0, 0) not in matrix_dict:
-        raise ValueError(
-            f"Expected to find a key [0,0,0] in the matrix file, but it was not found. "
-            f"Available keys: {list(matrix_dict.keys())}"
-        )
+        raw_keys = load_hdf5_keys(path)
+        coord_to_raw_key = {
+            tuple(map(int, r.strip("[]").split(","))): r
+            for r in raw_keys
+            if r.startswith("[")
+        }
+        _validate_hopping_coords(list(coord_to_raw_key.keys()), config)
 
-    # assert that the keys form a complete grid,
-    keys = np.array(list(matrix_dict.keys()))
-    max_coords = keys.max(axis=0)
-    min_coords = keys.min(axis=0)
-
-    if not np.all(np.abs(min_coords) == max_coords):
-        raise ValueError(
-            f"Expected the keys to form a complete grid with symmetric positive and negative coordinates, "
-            f"but found min_coords={min_coords} and max_coords={max_coords}."
-        )
-
-    validated_coords = set((0, 0, 0))
-    for coord in matrix_dict:
-        if coord in validated_coords:
-            continue
-        opposite_coord = tuple(-c for c in coord)
-        if opposite_coord not in matrix_dict:
-            raise ValueError(
-                f"Expected to find the opposite coordinate {opposite_coord} for {coord} in the matrix_dict, "
-                f"but it was not found. Available keys: {list(matrix_dict.keys())}"
+        kept_coords = [
+            coord
+            for coord in coord_to_raw_key
+            if coord[transport_ind] == 0
+            and (
+                config.device.neighbor_cell_cutoff is None
+                or all(
+                    abs(c) <= config.device.neighbor_cell_cutoff[i]
+                    for i, c in enumerate(coord)
+                )
             )
-        validated_coords.update([coord, opposite_coord])
+        ]
+        keys_filter = {coord_to_raw_key[c] for c in kept_coords}
 
-    # assert that more than the neighbor cell cutoff is available if the cutoff is requested
-    if config.device.neighbor_cell_cutoff is not None and any(
-        max_coords[i] < config.device.neighbor_cell_cutoff[i] for i in range(3)
-    ):
-        raise ValueError(
-            "Matrix contains fewer neighbor cells than requested."
-            f"({max_coords=}, {config.device.neighbor_cell_cutoff=})"
+        raw_dict = load_hdf5_dict(
+            path,
+            row_slice=row_slice,
+            keys_filter=keys_filter,
+            triu=True,
         )
+        matrix_dict = {
+            tuple(map(int, r.strip("[]").split(","))): m
+            for r, m in raw_dict.items()
+            if r.startswith("[")
+        }
+        del raw_dict
+    else:
+        # load the matrices
+        matrix_dict = distributed_load(path)
+        _validate_hopping_coords(list(matrix_dict.keys()), config)
 
-    # drop half the matrices
-    # NOTE: this is done on the CPU
-    matrix_dict = {
-        coord: np.triu(matrix) if isinstance(matrix, np.ndarray) else sps.triu(matrix)
-        for coord, matrix in matrix_dict.items()
-    }
+        # drop half the matrices
+        # NOTE: this is done on the CPU
+        matrix_dict = {
+            coord: (
+                np.triu(matrix) if isinstance(matrix, np.ndarray) else sps.triu(matrix)
+            )
+            for coord, matrix in matrix_dict.items()
+        }
 
     # assert that the matrix_dict have the same shape and force the
     # right type
+    sorted_coords = sorted(matrix_dict.keys())
     matrix_shape = matrix_dict[(0, 0, 0)].shape
     matrix_type = type(matrix_dict[(0, 0, 0)])
-    data = (
-        matrix_dict[(0, 0, 0)]
-        if isinstance(matrix_dict[(0, 0, 0)], np.ndarray)
-        else matrix_dict[(0, 0, 0)].data
-    )
-    if force_complex or np.imag(data).any():
-        matrix_dtype = np.complex128
+
+    if direct_sliced_load:
+        local_imag = np.array(
+            [
+                int(
+                    np.imag(
+                        matrix_dict[c]
+                        if isinstance(matrix_dict[c], np.ndarray)
+                        else matrix_dict[c].data
+                    ).any()
+                )
+                for c in sorted_coords
+            ],
+            dtype=np.int32,
+        )
+        global_imag = np.zeros_like(local_imag)
+        comm.block.all_reduce(local_imag, global_imag, op="max", backend="device_mpi")
+        coord_has_imag = {c: bool(v) for c, v in zip(sorted_coords, global_imag)}
     else:
-        matrix_dtype = np.float64
-    for coord, matrix in matrix_dict.items():
+        coord_has_imag = {
+            c: bool(
+                np.imag(
+                    matrix_dict[c]
+                    if isinstance(matrix_dict[c], np.ndarray)
+                    else matrix_dict[c].data
+                ).any()
+            )
+            for c in sorted_coords
+        }
+
+    matrix_dtype = (
+        np.complex128 if (force_complex or coord_has_imag[(0, 0, 0)]) else np.float64
+    )
+    for coord in sorted_coords:
+        matrix = matrix_dict[coord]
         if matrix.shape != matrix_shape:
             raise ValueError(
                 f"Matrix at coordinate {coord} has shape {matrix.shape}, "
@@ -514,20 +600,18 @@ def load_matrices(
                 f"Matrix at coordinate {coord} has type {type(matrix)}, "
                 f"but expected type is {matrix_type}."
             )
-        data = matrix if isinstance(matrix, np.ndarray) else matrix.data
-        if force_complex or np.imag(data).any():
-            dtype = np.complex128
-        else:
-            dtype = np.float64
+        dtype = (
+            np.complex128 if (force_complex or coord_has_imag[coord]) else np.float64
+        )
         if matrix_dtype != dtype:
             raise TypeError(
                 f"Matrix at coordinate {coord} has dtype {dtype}, "
                 f"but expected dtype is {matrix_dtype}."
             )
-        matrix_dict[coord] = matrix.astype(matrix_dtype)
+        matrix_dict[coord] = matrix.astype(matrix_dtype, copy=False)
 
     # drop keys outside the neighbor cell cutoff if requested
-    if config.device.neighbor_cell_cutoff is not None:
+    if not direct_sliced_load and config.device.neighbor_cell_cutoff is not None:
         matrix_dict = {
             coord: matrix
             for coord, matrix in matrix_dict.items()
@@ -539,29 +623,24 @@ def load_matrices(
 
     # transfer the matrix_dict to the GPU
     if isinstance(matrix_dict[(0, 0, 0)], np.ndarray):
-        matrix_dict = {
-            coord: xp.asarray(matrix) for coord, matrix in matrix_dict.items()
-        }
+        for coord in list(matrix_dict.keys()):
+            matrix_dict[coord] = xp.asarray(matrix_dict[coord])
     elif isinstance(matrix_dict[(0, 0, 0)], sps.spmatrix):
-        matrix_dict = {
-            coord: sparse.csr_matrix(matrix) for coord, matrix in matrix_dict.items()
-        }
+        for coord in list(matrix_dict.keys()):
+            matrix_dict[coord] = sparse.csr_matrix(matrix_dict[coord])
 
     # expand potentially if the system is periodic
     # and given bz unit cell matrix_dict
     if config.device.construct_from_unit_cell:
         matrix_dict = _create_matrix_from_unit_cells(config, matrix_dict)
 
-    # NOTE: for closed systems,
-    # transport direction will be None
-    transport_ind = "abc".index(config.device.transport_direction)
-
     # drop keys which are bigger than zero in the transport direction
-    matrix_dict = {
-        coord: matrix
-        for coord, matrix in matrix_dict.items()
-        if coord[transport_ind] == 0
-    }
+    if not direct_sliced_load:
+        matrix_dict = {
+            coord: matrix
+            for coord, matrix in matrix_dict.items()
+            if coord[transport_ind] == 0
+        }
 
     # make sure that the matrices are canonical
     for key, matrix in matrix_dict.items():
@@ -571,6 +650,10 @@ def load_matrices(
                     f"Matrix {matrix_name} at coordinate {key} is a dense array."
                 )
             matrix = sparse.csr_matrix(matrix)
+            matrix_dict[key] = matrix
+
+        if row_slice is not None and not direct_sliced_load:
+            matrix = matrix[row_slice[0] : row_slice[1], :]
             matrix_dict[key] = matrix
 
         if not matrix.has_canonical_format:
