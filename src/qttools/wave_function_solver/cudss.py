@@ -30,6 +30,15 @@ try:
         cp.dtype("complex128"): nvmath.CudaDataType.CUDA_C_64F,
     }
 
+    cudss_reordering_algs = {
+        "default": cudss.ReorderingAlg.DEFAULT,
+        "btf_colamd": cudss.ReorderingAlg.BTF_COLAMD,
+        "colamd": cudss.ReorderingAlg.COLAMD,
+        "amd": cudss.ReorderingAlg.AMD,
+        "nested_dissection": cudss.ReorderingAlg.NESTED_DISSECTION,
+        "none": cudss.ReorderingAlg.NONE,
+    }
+
     NAME_LEN = 64
 
     ALLOC = ctypes.CFUNCTYPE(
@@ -89,6 +98,7 @@ except ImportError:
 
 
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -108,6 +118,32 @@ from qttools.wave_function_solver.solver import (
 )
 
 profiler = Profiler()
+
+CUDSS_REORDERING_ALGS: tuple[str, ...] = (
+    "default",
+    "btf_colamd",
+    "colamd",
+    "amd",
+    "nested_dissection",
+    "none",
+)
+
+
+def _resolve_threading_lib(threading_lib: str | None) -> str | None:
+    """Resolves the cuDSS host-threading library path."""
+    if threading_lib is None:
+        return os.getenv("CUDSS_THREADING_LIB")
+    if threading_lib == "auto":
+        env_lib = os.getenv("CUDSS_THREADING_LIB")
+        if env_lib:
+            return env_lib
+        lib_dir = os.getenv("CUDSS_LIB_DIR")
+        if lib_dir:
+            matches = sorted(Path(lib_dir).glob("libcudss_mtlayer_gomp.so*"))
+            if matches:
+                return str(matches[0])
+        return None
+    return threading_lib
 
 
 def get_cudss_memory_usage() -> tuple[int, int]:
@@ -157,6 +193,30 @@ class cuDSS(WFSolver):
     local_rows : tuple[int, int], optional
         Exclusive ``(start_row, end_row)`` range owned by this rank for
         distributed solves. Must be provided together with ``comm``.
+    reordering_alg : str or None, optional
+        Reordering algorithm passed to ``CUDSS_CONFIG_REORDERING_ALG``
+        (one of ``"default"``, ``"btf_colamd"``, ``"colamd"``, ``"amd"``,
+        ``"nested_dissection"``, or ``"none"``). If ``None``, cuDSS's
+        default is used.
+    nd_nlevels : int or None, optional
+        Number of nested-dissection levels passed to
+        ``CUDSS_CONFIG_ND_NLEVELS``. Must be ``>= 0`` if provided.
+    host_nthreads : int or None, optional
+        Number of host threads passed to ``CUDSS_CONFIG_HOST_NTHREADS``.
+        Must be ``>= 1`` if provided.
+    threading_lib : str or None, optional
+        Path to the cuDSS host-threading layer shared library (e.g.,
+        ``libcudss_mtlayer_gomp.so.1``), or ``"auto"`` to locate it from
+        ``CUDSS_THREADING_LIB`` / ``CUDSS_LIB_DIR``. If ``None``, falls
+        back to the ``CUDSS_THREADING_LIB`` environment variable.
+    user_perm : np.ndarray or None, optional
+        Optional 1D ``int32`` permutation array of length ``nrows_global``
+        passed to ``CUDSS_DATA_USER_PERM`` to bypass cuDSS's internal
+        reordering phase.
+    user_nd_partition_tree : np.ndarray or None, optional
+        Optional 1D ``int32`` nested-dissection partition tree array of
+        length ``2**nd_nlevels - 1`` (bottom-up level order) passed to
+        ``CUDSS_DATA_USER_ND_PARTITION_TREE``. Requires ``user_perm``.
 
     """
 
@@ -175,6 +235,12 @@ class cuDSS(WFSolver):
         matrix_view: str = "full",
         comm: _SubCommunicator | None = None,
         local_rows: tuple[int, int] | None = None,
+        reordering_alg: str | None = None,
+        nd_nlevels: int | None = None,
+        host_nthreads: int | None = None,
+        threading_lib: str | None = None,
+        user_perm: np.ndarray | None = None,
+        user_nd_partition_tree: np.ndarray | None = None,
     ) -> None:
         """Initializes the cuDSS solver."""
         if not cudss_available:
@@ -200,7 +266,81 @@ class cuDSS(WFSolver):
         # device allocations.
         cudss.set_device_mem_handler(self._solver_handle, ctypes.addressof(_handler))
 
+        if user_nd_partition_tree is not None and user_perm is None:
+            raise ValueError("user_nd_partition_tree requires user_perm to be set.")
+
+        self._user_perm: np.ndarray | None = None
+        if user_perm is not None:
+            perm_arr = np.ascontiguousarray(user_perm, dtype=np.int32)
+            if perm_arr.ndim != 1:
+                raise ValueError(
+                    f"user_perm must be a 1D array, got shape {perm_arr.shape}."
+                )
+            self._user_perm = perm_arr
+
+        self._user_nd_partition_tree: np.ndarray | None = None
+        if user_nd_partition_tree is not None:
+            tree_arr = np.ascontiguousarray(user_nd_partition_tree, dtype=np.int32)
+            if tree_arr.ndim != 1:
+                raise ValueError(
+                    f"user_nd_partition_tree must be a 1D array, got shape {tree_arr.shape}."
+                )
+            n_nodes = int(tree_arr.size)
+            inferred_nlevels = (n_nodes + 1).bit_length() - 1
+            if n_nodes < 1 or (1 << inferred_nlevels) - 1 != n_nodes:
+                raise ValueError(
+                    f"user_nd_partition_tree length must be 2**k - 1 for k >= 1, "
+                    f"got {n_nodes}."
+                )
+            if nd_nlevels is None:
+                nd_nlevels = inferred_nlevels
+            elif int(nd_nlevels) != inferred_nlevels:
+                raise ValueError(
+                    f"nd_nlevels ({nd_nlevels}) does not match "
+                    f"user_nd_partition_tree length {n_nodes} "
+                    f"(expected nlevels={inferred_nlevels})."
+                )
+            self._user_nd_partition_tree = tree_arr
+
         self._solver_config = cudss.config_create()
+
+        if reordering_alg is not None:
+            alg_key = reordering_alg.strip().lower()
+            if alg_key not in cudss_reordering_algs:
+                raise ValueError(
+                    f"Unsupported cuDSS reordering_alg '{reordering_alg}'. "
+                    f"Must be one of {CUDSS_REORDERING_ALGS}."
+                )
+            val = np.array([int(cudss_reordering_algs[alg_key])], dtype=np.int32)
+            cudss.config_set(
+                self._solver_config,
+                cudss.ConfigParam.REORDERING_ALG,
+                val.ctypes.data,
+                val.nbytes,
+            )
+
+        if nd_nlevels is not None:
+            if int(nd_nlevels) < 0:
+                raise ValueError(f"nd_nlevels must be >= 0, got {nd_nlevels}.")
+            val = np.array([int(nd_nlevels)], dtype=np.int32)
+            cudss.config_set(
+                self._solver_config,
+                cudss.ConfigParam.ND_NLEVELS,
+                val.ctypes.data,
+                val.nbytes,
+            )
+
+        if host_nthreads is not None:
+            if int(host_nthreads) < 1:
+                raise ValueError(f"host_nthreads must be >= 1, got {host_nthreads}.")
+            val = np.array([int(host_nthreads)], dtype=np.int32)
+            cudss.config_set(
+                self._solver_config,
+                cudss.ConfigParam.HOST_NTHREADS,
+                val.ctypes.data,
+                val.nbytes,
+            )
+
         self._solver_data = cudss.data_create(self._solver_handle)
 
         self._matrix_handle = None
@@ -271,9 +411,9 @@ class cuDSS(WFSolver):
                 size_in_bytes=device_comm_size,
             )
 
-        threading_lib = os.getenv("CUDSS_THREADING_LIB")
-        if threading_lib is not None:
-            cudss.set_threading_layer(self._solver_handle, threading_lib)
+        resolved_threading_lib = _resolve_threading_lib(threading_lib)
+        if resolved_threading_lib is not None:
+            cudss.set_threading_layer(self._solver_handle, resolved_threading_lib)
 
     def _reset(self) -> None:
         """Destroys the cached cuDSS matrix descriptor and buffer refs."""
@@ -394,6 +534,28 @@ class cuDSS(WFSolver):
             self._indptr = a.indptr
             self._indices = a.indices
             self._data = a.data
+
+            if self._user_perm is not None:
+                if len(self._user_perm) != self._nrows_global:
+                    raise ValueError(
+                        f"user_perm length ({len(self._user_perm)}) does not match "
+                        f"matrix dimension ({self._nrows_global})."
+                    )
+                cudss.data_set(
+                    self._solver_handle,
+                    self._solver_data,
+                    cudss.DataParam.USER_PERM,
+                    self._user_perm.ctypes.data,
+                    self._user_perm.nbytes,
+                )
+            if self._user_nd_partition_tree is not None:
+                cudss.data_set(
+                    self._solver_handle,
+                    self._solver_data,
+                    cudss.DataParam.USER_ND_PARTITION_TREE,
+                    self._user_nd_partition_tree.ctypes.data,
+                    self._user_nd_partition_tree.nbytes,
+                )
 
             self._execute_phase(cudss.Phase.ANALYSIS, self._matrix_handle, 0, 0)
 

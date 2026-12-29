@@ -14,6 +14,20 @@ from qttools.wave_function_solver.strumpack import Strumpack
 from qttools.wave_function_solver.superlu import SuperLU
 from qttools.wave_function_solver.thomas import Thomas
 
+_CUDSS_OPTION_KEYS = (
+    "reordering_alg",
+    "nd_nlevels",
+    "host_nthreads",
+    "threading_lib",
+    "user_perm",
+    "user_nd_partition_tree",
+)
+
+
+def _extract_cudss_options(solver_options: dict[str, Any]) -> dict[str, Any]:
+    """Extracts cuDSS-specific keyword options from ``solver_options``."""
+    return {k: solver_options[k] for k in _CUDSS_OPTION_KEYS if k in solver_options}
+
 
 def _select_distributed_solver(
     inputs: dict[str, Any],
@@ -28,7 +42,7 @@ def _select_distributed_solver(
     if xp.__name__ == "cupy" and cudss_available:
         if quatrex_comm.rank == 0:
             print("Auto-selecting cuDSS solver for distributed execution.", flush=True)
-        return cuDSS(**inputs)
+        return cuDSS(**inputs, **_extract_cudss_options(solver_options))
 
     if not petsc_available:
         raise ValueError("Distributed CPU execution requires PETSc to be available.")
@@ -42,12 +56,13 @@ def _select_distributed_solver(
 
 def _select_non_distributed_solver(
     inputs: dict[str, Any],
+    solver_options: dict[str, Any],
 ) -> WFSolver:
     """Selects the best wave function solver for non-distributed execution."""
     if xp.__name__ == "cupy" and cudss_available:
         if quatrex_comm.rank == 0:
             print("Auto-selecting cuDSS solver.", flush=True)
-        return cuDSS(**inputs)
+        return cuDSS(**inputs, **_extract_cudss_options(solver_options))
 
     if quatrex_comm.rank == 0:
         print("Auto-selecting SuperLU solver as fallback.", flush=True)
@@ -63,7 +78,7 @@ def _auto_select_solver(
     if comm is not None and comm.size > 1:
         return _select_distributed_solver(inputs, solver_options)
 
-    return _select_non_distributed_solver(inputs)
+    return _select_non_distributed_solver(inputs, solver_options)
 
 
 def configure_solver(
@@ -118,6 +133,9 @@ def configure_solver(
 
     if solver_name not in ("petsc", "auto"):
         opts.pop("petsc_options", None)
+    if solver_name not in ("cudss", "auto"):
+        for key in _CUDSS_OPTION_KEYS:
+            opts.pop(key, None)
     if solver_name != "strumpack":
         opts.pop("strumpack_options", None)
         opts.pop("strumpack_args", None)

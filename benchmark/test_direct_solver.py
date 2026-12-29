@@ -53,8 +53,12 @@ from qttools.wave_function_solver import (
     configure_solver,
     cuDSS,
 )
-from qttools.wave_function_solver.cudss import cudss_available
+from qttools.wave_function_solver.cudss import CUDSS_REORDERING_ALGS, cudss_available
 from qttools.wave_function_solver.petsc import petsc_available
+from quatrex.device.nested_dissection import (
+    atom_graph_from_dcsx,
+    nested_dissection_orbitals,
+)
 
 DEFAULT_STRUMPACK_OPTIONS: dict[str, Any] = {
     "Matching": "NONE",
@@ -122,6 +126,18 @@ def _matrix_spec_for_solver(
     return matrix_dtype, matrix_property, "full", True
 
 
+def _log_phase(t0: float, msg: str) -> None:
+    """Prints a rank-0 timestamped progress line (with GPU pool usage if CuPy)."""
+    if comm.rank != 0:
+        return
+    elapsed = time.perf_counter() - t0
+    if xp.__name__ == "cupy":
+        pool_gib = bytes_to_gib(xp.get_default_memory_pool().used_bytes())
+        print(f"[{elapsed:7.2f}s] {msg} | pool_used={pool_gib:.2f} GiB", flush=True)
+    else:
+        print(f"[{elapsed:7.2f}s] {msg}", flush=True)
+
+
 def _create_direct_solver(
     solver_name: str,
     *,
@@ -131,6 +147,12 @@ def _create_direct_solver(
     matrix_view: str,
     strumpack_options: dict[str, Any] | None = None,
     strumpack_args: str | Sequence[str] | None = None,
+    cudss_reordering: str | None = None,
+    cudss_nd_nlevels: int | None = None,
+    cudss_host_nthreads: int | None = None,
+    cudss_threading_lib: str | None = None,
+    cudss_user_perm: np.ndarray | None = None,
+    cudss_user_nd_tree: np.ndarray | None = None,
 ) -> WFSolver:
     """Instantiates a configured ``WFSolver`` for serial or distributed execution."""
     subcomm = system.comm
@@ -140,6 +162,19 @@ def _create_direct_solver(
     solver_options: dict[str, Any] = {}
     if system.config.electron.solver.petsc_options is not None:
         solver_options["petsc_options"] = system.config.electron.solver.petsc_options
+    if solver_name == "cudss":
+        if cudss_reordering is not None and cudss_reordering != "geometric":
+            solver_options["reordering_alg"] = cudss_reordering
+        if cudss_nd_nlevels is not None:
+            solver_options["nd_nlevels"] = cudss_nd_nlevels
+        if cudss_host_nthreads is not None:
+            solver_options["host_nthreads"] = cudss_host_nthreads
+        if cudss_threading_lib is not None:
+            solver_options["threading_lib"] = cudss_threading_lib
+        if cudss_user_perm is not None:
+            solver_options["user_perm"] = cudss_user_perm
+        if cudss_user_nd_tree is not None:
+            solver_options["user_nd_partition_tree"] = cudss_user_nd_tree
     if solver_name == "strumpack":
         solver_options["strumpack_options"] = (
             dict(DEFAULT_STRUMPACK_OPTIONS)
@@ -206,6 +241,11 @@ def run_benchmark(
     track_memory: bool = True,
     strumpack_options: dict[str, Any] | None = None,
     strumpack_args: str | Sequence[str] | None = None,
+    cudss_reordering: str | None = None,
+    cudss_nd_nlevels: int | None = None,
+    cudss_nd_leaf_size: int = 2048,
+    cudss_host_nthreads: int | None = None,
+    cudss_threading_lib: str | None = None,
 ) -> Path | None:
     """Benchmarks direct wave function solver phases across energy points.
 
@@ -273,6 +313,7 @@ def run_benchmark(
 
     print("low_rank_obc override:", low_rank_obc, flush=True)
 
+    t_run0 = time.perf_counter()
     free_mempool()
     snap_baseline_local = snapshot_memory(None)
 
@@ -288,6 +329,11 @@ def run_benchmark(
     snap_static = snapshot_memory(subcomm)
     static_system_max = snap_static.pool_used_max
     static_system_sum = snap_static.pool_used_sum
+    _log_phase(
+        t_run0,
+        f"BenchmarkSystem ready ({system.name}, n_orbitals={system.n_orbitals}, "
+        f"static_pool_max={bytes_to_gib(static_system_max):.2f} GiB)",
+    )
 
     device_out_dir = Path(output_dir) / system.name
     if comm.rank == 0:
@@ -327,6 +373,63 @@ def run_benchmark(
 
         warmed_up = not warmup
 
+        cudss_user_perm: np.ndarray | None = None
+        cudss_user_nd_tree: np.ndarray | None = None
+        effective_nd_nlevels = cudss_nd_nlevels
+        if solver_label == "cudss" and cudss_reordering == "geometric":
+            _log_phase(
+                t_run0,
+                "Computing centered geometric nested dissection for cuDSS...",
+            )
+            t_graph0 = time.perf_counter()
+            orbitals_per_atom = np.diff(
+                np.asarray(get_host(system.device.orbital_offsets), dtype=np.int64)
+            )
+            atom_graph = atom_graph_from_dcsx(
+                [system.qtbm.bare_system_matrix], orbitals_per_atom
+            )
+            t_graph = max_time_across_ranks(time.perf_counter() - t_graph0, subcomm)
+
+            t_nd0 = time.perf_counter()
+            min_nd_nlevels = (
+                max(2, int(np.ceil(np.log2(subcomm.size))) + 1)
+                if subcomm.size > 1
+                else 2
+            )
+            internal_leaf_orbitals = min(cudss_nd_leaf_size, 128)
+            complete_depth = (
+                effective_nd_nlevels - 1
+                if effective_nd_nlevels is not None
+                else min_nd_nlevels - 1
+            )
+            nd = nested_dissection_orbitals(
+                atom_coordinates=system.device.atom_coordinates,
+                orbitals_per_atom=orbitals_per_atom,
+                max_depth=None,
+                graph=atom_graph,
+                max_leaf_orbitals=internal_leaf_orbitals,
+                complete_depth=complete_depth,
+            )
+            if effective_nd_nlevels is None:
+                effective_nd_nlevels = nd.cudss_nlevels_for_leaf_size(
+                    cudss_nd_leaf_size, min_nlevels=min_nd_nlevels
+                )
+            cudss_user_perm, cudss_user_nd_tree = nd.cudss_ordering(
+                effective_nd_nlevels
+            )
+            t_nd = max_time_across_ranks(time.perf_counter() - t_nd0, subcomm)
+            n_cudss_leaves = 1 << (effective_nd_nlevels - 1)
+            cudss_leaf_sizes = cudss_user_nd_tree[:n_cudss_leaves]
+            root_sep = int(cudss_user_nd_tree[-1]) if len(cudss_user_nd_tree) > 0 else 0
+            _log_phase(
+                t_run0,
+                f"Geometric ND done in {t_graph + t_nd:.2f}s "
+                f"(graph={t_graph:.2f}s, nd={t_nd:.2f}s, "
+                f"nlevels={effective_nd_nlevels}, target_leaf={cudss_nd_leaf_size}, "
+                f"leaves={n_cudss_leaves} [{int(cudss_leaf_sizes.min())}..{int(cudss_leaf_sizes.max())}], "
+                f"root_sep={root_sep})",
+            )
+
         with _create_direct_solver(
             solver_label,
             system=system,
@@ -335,9 +438,19 @@ def run_benchmark(
             matrix_view=matrix_view,
             strumpack_options=strumpack_options,
             strumpack_args=strumpack_args,
+            cudss_reordering=cudss_reordering,
+            cudss_nd_nlevels=effective_nd_nlevels,
+            cudss_host_nthreads=cudss_host_nthreads,
+            cudss_threading_lib=cudss_threading_lib,
+            cudss_user_perm=cudss_user_perm,
+            cudss_user_nd_tree=cudss_user_nd_tree,
         ) as solver:
             for energy in energy_list:
                 sync_and_barrier(subcomm)
+                _log_phase(
+                    t_run0,
+                    f"Assembling {solver_label} system for E={energy:.3f} eV...",
+                )
                 t_asm0 = time.perf_counter()
                 with system.assemble_energy(
                     energy, expand_low_rank=expand_low_rank
@@ -354,6 +467,11 @@ def run_benchmark(
                     t_assemble = max_time_across_ranks(
                         time.perf_counter() - t_asm0, subcomm
                     )
+                    _log_phase(
+                        t_run0,
+                        f"Assembly done in {t_assemble:.2f}s "
+                        f"(local nnz={format_count(a_sp.nnz)}, rhs={rhs.shape})",
+                    )
 
                     if not warmed_up:
                         with _create_direct_solver(
@@ -364,6 +482,12 @@ def run_benchmark(
                             matrix_view=matrix_view,
                             strumpack_options=strumpack_options,
                             strumpack_args=strumpack_args,
+                            cudss_reordering=cudss_reordering,
+                            cudss_nd_nlevels=effective_nd_nlevels,
+                            cudss_host_nthreads=cudss_host_nthreads,
+                            cudss_threading_lib=cudss_threading_lib,
+                            cudss_user_perm=cudss_user_perm,
+                            cudss_user_nd_tree=cudss_user_nd_tree,
                         ) as w_solver:
                             w_solver.analyze(a_sp)
                             w_solver.factorize(a_sp)
@@ -398,6 +522,10 @@ def run_benchmark(
                     did_analyze = False
                     if not solver.is_analyzed:
                         sync_and_barrier(subcomm)
+                        _log_phase(
+                            t_run0,
+                            f"Starting {solver_label} analyze (E={energy:.3f} eV)...",
+                        )
                         t_an0 = time.perf_counter()
                         with track_phase_memory(
                             subcomm, enable_hook=track_memory
@@ -411,6 +539,10 @@ def run_benchmark(
                         sync_and_barrier(subcomm)
                         t_analyze = max_time_across_ranks(
                             time.perf_counter() - t_an0, subcomm
+                        )
+                        _log_phase(
+                            t_run0,
+                            f"Finished {solver_label} analyze in {t_analyze:.2f}s",
                         )
                         did_analyze = True
                         assert mem_an.stats is not None
@@ -434,6 +566,10 @@ def run_benchmark(
 
                     # Phase 2: Numerical factorization.
                     sync_and_barrier(subcomm)
+                    _log_phase(
+                        t_run0,
+                        f"Starting {solver_label} factorize (E={energy:.3f} eV)...",
+                    )
                     t_fac0 = time.perf_counter()
                     with track_phase_memory(
                         subcomm, enable_hook=track_memory
@@ -494,6 +630,10 @@ def run_benchmark(
 
                     # Phase 3: Triangular / back-substitution solve.
                     sync_and_barrier(subcomm)
+                    _log_phase(
+                        t_run0,
+                        f"Starting {solver_label} solve (E={energy:.3f} eV)...",
+                    )
                     t_sol0 = time.perf_counter()
                     with track_phase_memory(
                         subcomm, enable_hook=track_memory
@@ -812,6 +952,47 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable CuPy PeakMemoryHook during timed phases.",
     )
+    parser.add_argument(
+        "--cudss-reordering",
+        type=str,
+        choices=CUDSS_REORDERING_ALGS + ("geometric",),
+        default=None,
+        help=(
+            "Override cuDSS reordering: one of CUDSS_CONFIG_REORDERING_ALG "
+            "values or 'geometric' for centered geometric nested dissection."
+        ),
+    )
+    parser.add_argument(
+        "--cudss-nd-nlevels",
+        type=int,
+        default=None,
+        help="Override cuDSS CUDSS_CONFIG_ND_NLEVELS.",
+    )
+    parser.add_argument(
+        "--cudss-nd-leaf-size",
+        type=int,
+        default=2048,
+        help=(
+            "Target maximum orbitals per cuDSS ND leaf when using "
+            "--cudss-reordering geometric (default: 2048). Used to infer "
+            "nlevels automatically unless --cudss-nd-nlevels is set."
+        ),
+    )
+    parser.add_argument(
+        "--cudss-host-nthreads",
+        type=int,
+        default=None,
+        help="Override cuDSS CUDSS_CONFIG_HOST_NTHREADS.",
+    )
+    parser.add_argument(
+        "--cudss-threading-lib",
+        type=str,
+        default=None,
+        help=(
+            "Path to cuDSS host-threading library (e.g. libcudss_mtlayer_gomp.so.1) "
+            "or 'auto' to locate it from CUDSS_THREADING_LIB / CUDSS_LIB_DIR."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -831,15 +1012,15 @@ if __name__ == "__main__":
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         # ),
-        # Path(
-        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
-        # ),
+        Path(
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
         # ),
-        Path(
-            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
-        ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
+        # ),
     ]
     energies = (
         args.energies
@@ -862,4 +1043,9 @@ if __name__ == "__main__":
             append=args.append or (args.csv_path is not None and idx > 0),
             log_memory=args.log_memory,
             track_memory=not args.no_memory_profile,
+            cudss_reordering=args.cudss_reordering,
+            cudss_nd_nlevels=args.cudss_nd_nlevels,
+            cudss_nd_leaf_size=args.cudss_nd_leaf_size,
+            cudss_host_nthreads=args.cudss_host_nthreads,
+            cudss_threading_lib=args.cudss_threading_lib,
         )

@@ -510,3 +510,135 @@ def test_distributed_real_symmetric_system(n: int, m: int, solver_spec: WFSolver
     x = xp.concatenate(comm.allgather(x_local), axis=0)
     assert x.shape == (n, m)
     assert xp.allclose(a @ x, b, atol=1e-6)
+
+
+@pytest.mark.parametrize("reordering_alg", ["default", "amd", "none"])
+def test_cudss_reordering_and_threading_options(reordering_alg: str):
+    """Tests cuDSS reordering_alg, nd_nlevels, host_nthreads, and threading_lib options."""
+    if xp.__name__ != "cupy" or not nvmath_available:
+        pytest.skip("cuDSS requires CuPy and nvmath.")
+
+    a, b = _assemble_system(27, 2, sparse_format="csr", order="F")
+    a = a.real.astype(xp.float64)
+    a = a + a.T
+    b = b.real.astype(xp.float64, order="F")
+    a_upper = sparse.triu(a, format="csr")
+
+    with configure_solver(
+        "cudss",
+        matrix_dtype=xp.float64,
+        matrix_property="symmetric_indefinite",
+        matrix_view="upper",
+        solver_options={
+            "reordering_alg": reordering_alg,
+            "nd_nlevels": 2,
+            "host_nthreads": 2,
+            "threading_lib": "auto",
+        },
+    ) as solver:
+        solver.analyze(a_upper)
+        solver.factorize(a_upper)
+        x = solver.solve(b)
+
+    assert xp.allclose(a @ x, b, atol=1e-6)
+
+
+def test_cudss_invalid_options():
+    """Tests that invalid cuDSS reordering/threading options raise ValueError."""
+    if xp.__name__ != "cupy" or not nvmath_available:
+        pytest.skip("cuDSS requires CuPy and nvmath.")
+
+    with pytest.raises(ValueError, match="reordering_alg"):
+        cuDSS(reordering_alg="not_a_real_alg")
+    with pytest.raises(ValueError, match="nd_nlevels"):
+        cuDSS(nd_nlevels=-1)
+    with pytest.raises(ValueError, match="host_nthreads"):
+        cuDSS(host_nthreads=0)
+    with pytest.raises(ValueError, match="user_perm"):
+        cuDSS(user_nd_partition_tree=xp.asnumpy(xp.array([1, 1, 1], dtype=xp.int32)))
+
+
+def test_cudss_user_perm_and_nd_tree():
+    """Tests cuDSS with geometric nested dissection USER_PERM + USER_ND_PARTITION_TREE."""
+    if xp.__name__ != "cupy" or not nvmath_available:
+        pytest.skip("cuDSS requires CuPy and nvmath.")
+
+    import numpy as np
+    import scipy.sparse as sp
+
+    from quatrex.device.nested_dissection import (
+        atom_graph_from_cutoff,
+        nested_dissection_orbitals,
+    )
+
+    nx, ny, nz = 8, 3, 2
+    xs, ys, zs = np.meshgrid(
+        np.arange(nx, dtype=float),
+        np.arange(ny, dtype=float),
+        np.arange(nz, dtype=float),
+        indexing="ij",
+    )
+    coords = np.column_stack((xs.ravel(), ys.ravel(), zs.ravel()))
+    orbs_per_atom = np.full(len(coords), 2, dtype=np.int64)
+    n = int(orbs_per_atom.sum())
+
+    graph = atom_graph_from_cutoff(coords, cutoff=1.5)
+    nd = nested_dissection_orbitals(
+        atom_coordinates=coords,
+        orbitals_per_atom=orbs_per_atom,
+        max_depth=2,
+        graph=graph,
+        max_leaf_orbitals=0,
+        complete_tree=True,
+    )
+    perm, tree = nd.cudss_ordering(nlevels=3)
+
+    a_host = sp.kron(graph, np.ones((2, 2)), format="csr") + 20.0 * sp.eye(
+        n, format="csr"
+    )
+    a = sparse.csr_matrix(a_host.astype(np.float64))
+    a_upper = sparse.triu(a, format="csr")
+    b = xp.asarray(xp.random.rand(n, 2), dtype=xp.float64, order="F")
+
+    with configure_solver(
+        "cudss",
+        matrix_dtype=xp.float64,
+        matrix_property="symmetric_indefinite",
+        matrix_view="upper",
+        solver_options={
+            "user_perm": perm,
+            "user_nd_partition_tree": tree,
+        },
+    ) as solver:
+        solver.analyze(a_upper)
+        solver.factorize(a_upper)
+        x = solver.solve(b)
+
+    assert xp.allclose(a @ x, b, atol=1e-6)
+
+    # Also test leaf-size-inferred nlevels with internal sub-leaf dissection.
+    nd_sub = nested_dissection_orbitals(
+        atom_coordinates=coords,
+        orbitals_per_atom=orbs_per_atom,
+        max_depth=None,
+        graph=graph,
+        max_leaf_orbitals=8,
+        complete_depth=1,
+    )
+    inferred_nlevels = nd_sub.cudss_nlevels_for_leaf_size(32, min_nlevels=2)
+    perm_sub, tree_sub = nd_sub.cudss_ordering(inferred_nlevels)
+    with configure_solver(
+        "cudss",
+        matrix_dtype=xp.float64,
+        matrix_property="symmetric_indefinite",
+        matrix_view="upper",
+        solver_options={
+            "user_perm": perm_sub,
+            "user_nd_partition_tree": tree_sub,
+        },
+    ) as solver:
+        solver.analyze(a_upper)
+        solver.factorize(a_upper)
+        x_sub = solver.solve(b)
+
+    assert xp.allclose(a @ x_sub, b, atol=1e-6)
