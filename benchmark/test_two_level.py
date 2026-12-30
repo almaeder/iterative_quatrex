@@ -123,6 +123,9 @@ def run_benchmark(
     split_contacts: bool = False,
     split_reflected: bool = False,
     solver_factory: Callable[[], WFSolver] | None = None,
+    subdomain_precision: str = "fp64",
+    partition_balance: str = "uniform",
+    domain_owner_balance: str = "contiguous",
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
     append: bool = False,
@@ -382,6 +385,8 @@ def run_benchmark(
                 overlap,
                 domain_size=dom_spec,
                 partitions=part_spec if dom_spec is None else None,
+                partition_balance=partition_balance,
+                domain_owner_balance=domain_owner_balance,
                 save_plot=save_partition_plots,
                 plot_path=device_out_dir,
             )
@@ -459,6 +464,7 @@ def run_benchmark(
                     cap_strength=cap_val,
                     woodbury_cap=woodbury_cap,
                     solver_factory=solver_factory,
+                    subdomain_precision=subdomain_precision,
                 )
             )
             coarse_solver_factory = resolve_coarse_solver_factory(
@@ -1386,6 +1392,36 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable CuPy PeakMemoryHook during timed phases.",
     )
+    parser.add_argument(
+        "--subdomain-precision",
+        type=str,
+        choices=("fp64", "fp32"),
+        default="fp64",
+        help=(
+            "Floating-point precision for Schwarz subdomain direct solves "
+            "inside fp64 Block GMRES (default: fp64)."
+        ),
+    )
+    parser.add_argument(
+        "--partition-balance",
+        type=str,
+        choices=("uniform", "core", "extended"),
+        default="uniform",
+        help=(
+            "Axis cut-point balancing mode for domain decomposition: "
+            "'uniform' (default), 'core', or 'extended'."
+        ),
+    )
+    parser.add_argument(
+        "--domain-owner-balance",
+        type=str,
+        choices=("contiguous", "weighted"),
+        default="contiguous",
+        help=(
+            "Domain-to-rank assignment strategy: 'contiguous' (default) or "
+            "'weighted'."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1439,6 +1475,9 @@ if __name__ == "__main__":
             woodbury_rhs_chunk_size=args.woodbury_rhs_chunk_size,
             split_contacts=args.split_contacts,
             split_reflected=args.split_reflected,
+            subdomain_precision=args.subdomain_precision,
+            partition_balance=args.partition_balance,
+            domain_owner_balance=args.domain_owner_balance,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
             append=args.append or (args.csv_path is not None and idx > 0),

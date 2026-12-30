@@ -17,21 +17,35 @@ else:
 profiler = Profiler()
 
 
+def _safe_matmul(v: sparse.spmatrix | NDArray, x: NDArray) -> NDArray:
+    """Computes ``v @ x`` with matched dtypes for sparse/dense CuPy/SciPy compatibility."""
+    common_dtype = xp.result_type(v.dtype, x.dtype)
+    v_use = v if v.dtype == common_dtype else v.astype(common_dtype)
+    x_use = x if x.dtype == common_dtype else x.astype(common_dtype)
+    return v_use @ x_use
+
+
 def _real_aware_dense_matmul(w: NDArray, t: NDArray) -> NDArray:
-    """Computes ``w @ t`` using real arithmetic when ``w`` is real and ``t`` is complex."""
+    """Computes ``w @ t`` using real arithmetic when ``w`` is real and ``t`` is complex.
+
+    Preserves ``w``'s floating precision (casting the smaller ``t`` operand to
+    match ``w`` when ``w`` is lower precision, e.g. ``float32`` / ``complex64``)
+    to avoid upcasting a large ``W`` buffer during mixed-precision solves.
+    """
     if xp.issubdtype(w.dtype, xp.floating) and xp.iscomplexobj(t):
         is_1d = t.ndim == 1
         t_2d = t[:, None] if is_1d else t
-        out_dtype = xp.result_type(w.dtype, t_2d.dtype)
-        real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
-        t_real = xp.ascontiguousarray(t_2d.astype(out_dtype, copy=False)).view(
+        real_dtype = xp.dtype(w.dtype)
+        cplx_dtype = _complex_dtype_for_real(real_dtype)
+        t_real = xp.ascontiguousarray(t_2d.astype(cplx_dtype, copy=False)).view(
             real_dtype
         )
-        y_real = w.astype(real_dtype, copy=False) @ t_real
-        y = xp.ascontiguousarray(y_real, dtype=real_dtype).view(
-            _complex_dtype_for_real(real_dtype)
-        )
+        y_real = w @ t_real
+        y = xp.ascontiguousarray(y_real, dtype=real_dtype).view(cplx_dtype)
         return y[:, 0] if is_1d else y
+    if xp.iscomplexobj(w) or not xp.iscomplexobj(t):
+        t_cast = t.astype(w.dtype, copy=False)
+        return w @ t_cast
     return w @ t
 
 
@@ -39,8 +53,10 @@ def real_aware_solve(solver: WFSolver, b: NDArray) -> NDArray:
     """Solves :math:`A_0 x = b` using real arithmetic when ``solver`` is real.
 
     When ``solver.matrix_dtype`` is real floating and ``b`` is complex,
-    views ``b`` of shape ``(n, p)`` as a real array of shape ``(n, 2 * p)``,
-    calls ``solver.solve``, and views the result back as complex.
+    views ``b`` of shape ``(n, p)`` as a real array of shape ``(n, 2 * p)``
+    in ``solver.matrix_dtype``, calls ``solver.solve``, and views the result
+    back as the matching complex dtype (``complex64`` for ``float32``,
+    ``complex128`` for ``float64``).
 
     Parameters
     ----------
@@ -53,7 +69,8 @@ def real_aware_solve(solver: WFSolver, b: NDArray) -> NDArray:
     Returns
     -------
     NDArray
-        Solution array with the same shape as ``b``.
+        Solution array with the same shape as ``b`` in ``solver``'s
+        precision.
 
     """
     b_arr = xp.asarray(b)
@@ -61,23 +78,17 @@ def real_aware_solve(solver: WFSolver, b: NDArray) -> NDArray:
     if xp.issubdtype(solver_dtype, xp.floating) and xp.iscomplexobj(b_arr):
         is_1d = b_arr.ndim == 1
         b_2d = b_arr[:, None] if is_1d else b_arr
+        target_cplx = _complex_dtype_for_real(solver_dtype)
         if b_2d.shape[1] == 0:
-            return xp.empty(
-                (b_2d.shape[0], 0),
-                dtype=xp.result_type(solver_dtype, b_2d.dtype),
-            )
-        out_dtype = xp.result_type(solver_dtype, b_2d.dtype)
-        real_dtype = xp.real(xp.empty(0, dtype=out_dtype)).dtype
-        b_real = xp.ascontiguousarray(b_2d.astype(out_dtype, copy=False)).view(
-            real_dtype
+            return xp.empty((b_2d.shape[0], 0), dtype=target_cplx)
+        b_real = xp.ascontiguousarray(b_2d.astype(target_cplx, copy=False)).view(
+            solver_dtype
         )
-        if b_real.dtype != solver_dtype:
-            b_real = b_real.astype(solver_dtype, copy=False)
         x_real = solver.solve(b_real)
         if x_real.ndim == 1:
             x_real = x_real[:, None]
-        x_real = xp.ascontiguousarray(x_real, dtype=real_dtype)
-        x = x_real.view(_complex_dtype_for_real(real_dtype))
+        x_real = xp.ascontiguousarray(x_real, dtype=solver_dtype)
+        x = x_real.view(target_cplx)
         return x[:, 0] if is_1d else x
 
     b_cast = b_arr.astype(solver_dtype, copy=False)
@@ -202,7 +213,7 @@ class WoodburySolver:
             del u_dense
             if w.ndim == 1:
                 w = w[:, None]
-            vw = update.v @ w
+            vw = _safe_matmul(update.v, w)
             if output_rows is not None:
                 # Explicitly copy so the full (n, r) buffer is freed when
                 # output_rows is a slice view.
@@ -221,7 +232,13 @@ class WoodburySolver:
 
         u_is_sparse = sparse.issparse(update.u)
         u_src = update.u.tocsc() if u_is_sparse else xp.asarray(update.u)
-        w_dtype = xp.result_type(self.base_solver.matrix_dtype, update.u.dtype)
+        solver_dtype = xp.dtype(self.base_solver.matrix_dtype)
+        if xp.issubdtype(solver_dtype, xp.floating) and xp.issubdtype(
+            update.u.dtype, xp.complexfloating
+        ):
+            w_dtype = _complex_dtype_for_real(solver_dtype)
+        else:
+            w_dtype = solver_dtype
         vw_dtype = xp.result_type(update.v.dtype, w_dtype)
         w_out = xp.empty((n_out, r), dtype=w_dtype)
         vw = xp.empty((r, r), dtype=vw_dtype)
@@ -234,7 +251,7 @@ class WoodburySolver:
             del u_chunk
             if w_chunk.ndim == 1:
                 w_chunk = w_chunk[:, None]
-            vw[:, j0:j1] = update.v @ w_chunk
+            vw[:, j0:j1] = _safe_matmul(update.v, w_chunk)
             w_out[:, j0:j1] = (
                 w_chunk[output_rows, :] if output_rows is not None else w_chunk
             )
@@ -331,7 +348,7 @@ class WoodburySolver:
 
         is_1d = y.ndim == 1
         y_2d = y[:, None] if is_1d else y
-        vy = self._update.v @ y_2d
+        vy = _safe_matmul(self._update.v, y_2d)
         solve_dtype = xp.result_type(self._k_dtype, vy.dtype)
         # lu_solve requires matching dtype with the LU factors on CuPy.
         if solve_dtype == self._k_dtype:

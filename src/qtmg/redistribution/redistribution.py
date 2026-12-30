@@ -1075,3 +1075,60 @@ class DomainRedistributor:
             shape=(self.n_local_rows, n_global_cols),
             dtype=out_dtype,
         )
+
+
+def balanced_domain_owner(
+    overlapping: OverlappingPartition,
+    n_ranks: int,
+    *,
+    exponent: float = 1.5,
+) -> np.ndarray:
+    """Computes a load-balanced domain-to-rank assignment via LPT bin packing.
+
+    Estimates each domain's sparse-direct work weight as
+    ``len(overlapping.indices[k]) ** exponent`` (where ``exponent=1.5``
+    approximates 3D nested-dissection factor nonzero and solve scaling) and
+    greedily assigns domains in descending weight order to the currently
+    least-loaded rank.
+
+    Parameters
+    ----------
+    overlapping : OverlappingPartition
+        Global overlapping orbital partition.
+    n_ranks : int
+        Number of MPI ranks to distribute domains across (must be >= 1).
+    exponent : float, optional
+        Power-law weight exponent applied to extended domain size.
+        Default is ``1.5``.
+
+    Returns
+    -------
+    np.ndarray
+        1D ``int64`` array of length ``overlapping.n_domains`` mapping each
+        domain to its assigned rank in ``[0, n_ranks)``.
+
+    """
+    n_ranks = int(n_ranks)
+    if n_ranks < 1:
+        raise ValueError(f"n_ranks must be >= 1, got {n_ranks}.")
+    if exponent < 0.0:
+        raise ValueError(f"exponent must be non-negative, got {exponent}.")
+
+    n_domains = int(overlapping.n_domains)
+    if n_domains == 0:
+        return np.empty(0, dtype=np.int64)
+    if n_ranks == 1:
+        return np.zeros(n_domains, dtype=np.int64)
+
+    sizes = np.array([int(idx.size) for idx in overlapping.indices], dtype=np.float64)
+    weights = np.power(sizes, float(exponent))
+
+    # Deterministic Longest Processing Time (LPT) greedy assignment.
+    order = np.argsort(-weights, kind="stable")
+    rank_loads = np.zeros(n_ranks, dtype=np.float64)
+    owner = np.empty(n_domains, dtype=np.int64)
+    for dom_id in order:
+        target_rank = int(np.argmin(rank_loads))
+        owner[dom_id] = target_rank
+        rank_loads[target_rank] += weights[dom_id]
+    return owner

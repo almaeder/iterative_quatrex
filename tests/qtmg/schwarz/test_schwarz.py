@@ -671,3 +671,28 @@ def test_schwarz_clear_woodbury_state_preserves_analysis():
         precond.factorize(a0)
         y2 = precond @ b
         xp.testing.assert_allclose(y2, y1, atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["ras", "weighted"])
+def test_schwarz_fp32_preconditioner_with_fp64_gmres(mode):
+    """complex64 subdomain solves inside complex128 GMRES converge to fp64 rtol=1e-6."""
+    from qtmg.gmres.gmres import gmres
+
+    _, _, a, op = _chain_system(n=24, partitions=(4, 1, 1), overlap_hops=2)
+    rng = np.random.default_rng(77)
+    b = xp.asarray(rng.standard_normal((24, 3)) + 1j * rng.standard_normal((24, 3)))
+
+    with SchwarzPreconditioner(
+        op,
+        lambda: SuperLU(matrix_dtype=xp.complex64),
+        cap_strength=0.5,
+        mode=mode,
+        dtype=xp.complex128,
+    ) as precond:
+        precond.preprocess(a)
+        assert precond.get_memory_info()["solver_dtype"] == "complex64"
+        x, info = gmres(a, b, M=precond, rtol=1e-6, restart=30, maxiter=5)
+        assert info == 0
+        assert x.dtype == xp.complex128
+        rel_res = float(xp.linalg.norm(a @ x - b) / xp.linalg.norm(b))
+        assert rel_res < 1e-6

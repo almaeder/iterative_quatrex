@@ -18,7 +18,7 @@ from qtmg.partitioning.core_partitioner import partition_orbitals
 from qtmg.partitioning.overlap_addition import OverlappingPartition, add_overlap
 from qtmg.partitioning.verification import verify_partition
 from qtmg.partitioning.visualization import plot_overlapping_partition
-from qtmg.redistribution import DomainRedistributor
+from qtmg.redistribution import DomainRedistributor, balanced_domain_owner
 from qttools import NDArray, xp
 from qttools.comm import comm
 from qttools.comm.comm import _SubCommunicator
@@ -164,9 +164,16 @@ def resolve_schwarz_dtypes_and_solver_factory(
     woodbury_cap: bool,
     solver_factory: Callable[[], WFSolver] | None = None,
     subdomain_solver: str = "auto",
+    subdomain_precision: str = "fp64",
     grumps_options: dict[str, Any] | None = None,
 ) -> tuple[bool, Any, Callable[[], WFSolver]]:
     """Resolves Schwarz preconditioner dtype and optimal subdomain direct solver factory."""
+    prec_key = subdomain_precision.strip().lower()
+    if prec_key not in ("fp64", "fp32"):
+        raise ValueError(
+            f"subdomain_precision must be 'fp64' or 'fp32', got {subdomain_precision!r}."
+        )
+
     cap_val = float(cap_strength)
     base_is_real = (
         system.system_matrix_is_real
@@ -186,7 +193,10 @@ def resolve_schwarz_dtypes_and_solver_factory(
         and not woodbury_cap
     )
     solver_is_complex = (not base_is_real) or (cap_val != 0.0 and not woodbury_cap)
-    solver_dtype = xp.complex128 if solver_is_complex else xp.float64
+    if prec_key == "fp32":
+        solver_dtype = xp.complex64 if solver_is_complex else xp.float32
+    else:
+        solver_dtype = xp.complex128 if solver_is_complex else xp.float64
 
     solver_key = subdomain_solver.strip().lower()
     if solver_key == "auto":
@@ -963,12 +973,19 @@ def build_verified_partition(
     *,
     domain_size: DomainSizeSpec | None = None,
     partitions: PartitionSpec | None = None,
+    partition_balance: str = "uniform",
+    domain_owner_balance: str = "contiguous",
     save_plot: bool = True,
     plot_path: Path | None = None,
 ) -> tuple[PartitionSpec, OverlappingPartition, DomainRedistributor | None]:
     """Builds, verifies, and prepares a distributed overlapping orbital partition."""
     if (domain_size is None) == (partitions is None):
         raise ValueError("Specify exactly one of 'domain_size' or 'partitions'.")
+    if domain_owner_balance not in ("contiguous", "weighted"):
+        raise ValueError(
+            "domain_owner_balance must be 'contiguous' or 'weighted', "
+            f"got {domain_owner_balance!r}."
+        )
 
     if partitions is not None:
         if len(partitions) != 3 or min(partitions) < 1:
@@ -989,6 +1006,8 @@ def build_verified_partition(
         system.lattice_vectors,
         resolved_partitions,
         periodic=system.periodic,
+        balance=partition_balance,
+        overlap_distance=overlap if partition_balance == "extended" else None,
     )
     overlapping = add_overlap(
         partition,
@@ -1012,8 +1031,17 @@ def build_verified_partition(
             f"Partition verification failed for {system.name}: {report.errors}"
         )
 
+    domain_owner = (
+        balanced_domain_owner(overlapping, system.comm.size)
+        if system.comm.size > 1 and domain_owner_balance == "weighted"
+        else None
+    )
     redistributor = (
-        DomainRedistributor(overlapping, comm=system.comm)
+        DomainRedistributor(
+            overlapping,
+            comm=system.comm,
+            domain_owner=domain_owner,
+        )
         if system.comm.size > 1
         else None
     )

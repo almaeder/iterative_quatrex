@@ -493,6 +493,7 @@ def _check_graph(
                 partition.partitions,
                 partition.periodic,
                 heights,
+                cuts=partition.cuts,
             )
             needed = max(needed, float(distance[outside].max()))
 
@@ -600,6 +601,7 @@ def _check_contacts(
                     partition.partitions,
                     partition.periodic,
                     heights,
+                    cuts=partition.cuts,
                 )
             closest = float(distance[indices].min())
             clearance[c] = min(clearance[c], closest)

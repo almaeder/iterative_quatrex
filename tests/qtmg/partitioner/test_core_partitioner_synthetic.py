@@ -205,3 +205,55 @@ def test_origin_is_minimal_coordinate():
     xp.testing.assert_array_equal(partition.origin, _arr([10, -3, 7], float))
     # Offsets from the origin are 0, 1, 2 -> fractional 0, .5, 1 -> cells 0, 1, 1.
     _assert_owner(partition, [0, 7, 7])
+
+
+def test_partition_balance_core_and_extended():
+    """Balanced core and extended cuts equalize counts and pass verification & coarsening."""
+    from qtmg.partitioning.coarsening import coarsen_overlap
+    from qtmg.partitioning.overlap_addition import add_overlap
+    from qtmg.partitioning.verification import verify_partition
+    from qtmg.redistribution import balanced_domain_owner
+
+    # Non-uniform orbital positions along x (denser in the middle, sparser at ends).
+    t = np.linspace(0.0, 1.0, 400)
+    x = 40.0 * (0.5 + 0.5 * np.sign(t - 0.5) * np.abs(2 * t - 1) ** 1.5)
+    coords = _arr(np.column_stack([x, np.zeros_like(x), np.zeros_like(x)]), float)
+    lattice = np.diag([40.0, 1.0, 1.0])
+
+    p_unif = partition_orbitals(coords, lattice, (4, 1, 1), balance="uniform")
+    p_core = partition_orbitals(coords, lattice, (4, 1, 1), balance="core")
+    p_ext = partition_orbitals(
+        coords, lattice, (4, 1, 1), balance="extended", overlap_distance=4.0
+    )
+
+    assert p_core.cuts is not None
+    assert p_ext.cuts is not None
+
+    # Core-balanced counts should be nearly equal (100 per domain).
+    core_counts = [int(c.size) for c in p_core.core_indices]
+    assert max(core_counts) - min(core_counts) <= 2
+
+    # Extended-balanced counts should be much more balanced than uniform.
+    ov_unif = add_overlap(p_unif, coords, lattice, overlap_distance=4.0)
+    ov_ext = add_overlap(p_ext, coords, lattice, overlap_distance=4.0)
+    unif_ext_sizes = [int(idx.size) for idx in ov_unif.indices]
+    bal_ext_sizes = [int(idx.size) for idx in ov_ext.indices]
+    assert (max(bal_ext_sizes) / min(bal_ext_sizes)) < (
+        max(unif_ext_sizes) / min(unif_ext_sizes)
+    )
+    assert max(bal_ext_sizes) - min(bal_ext_sizes) <= 4
+
+    # Verification and coarsening must succeed cleanly on balanced cuts.
+    report = verify_partition(ov_ext, coords, lattice, emit_warnings=False)
+    assert report.ok
+    coarse = coarsen_overlap(ov_ext, (2, 1, 1), coords, lattice)
+    assert coarse.core.cuts is not None
+    assert coarse.n_domains == 2
+
+    # Weighted domain_owner reduces max rank load on imbalanced uniform partition.
+    owners_w = balanced_domain_owner(ov_unif, n_ranks=2, exponent=1.5)
+    assert owners_w.shape == (4,)
+    w_dom = np.array(unif_ext_sizes, dtype=float) ** 1.5
+    max_w = max(w_dom[owners_w == r].sum() for r in range(2))
+    max_c = max(w_dom[:2].sum(), w_dom[2:].sum())
+    assert max_w <= max_c + 1e-12

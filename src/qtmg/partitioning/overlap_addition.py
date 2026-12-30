@@ -78,6 +78,7 @@ def _distance_to_core(
     partitions: tuple[int, int, int],
     periodic: tuple[bool, bool, bool],
     heights: np.ndarray,
+    cuts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> NDArray:
     """Computes the geometric distance of every orbital to a core cell.
 
@@ -100,6 +101,9 @@ def _distance_to_core(
     heights : np.ndarray
         Distance between opposite faces of the device cell along each
         lattice vector, shape: (3,)
+    cuts : tuple[np.ndarray, np.ndarray, np.ndarray], optional
+        Optional per-axis fractional cell boundaries from ``Partition.cuts``.
+        Defaults to ``None`` (uniform ``[i / p, (i + 1) / p]`` bounds).
 
     Returns
     -------
@@ -109,8 +113,12 @@ def _distance_to_core(
     """
     squared = xp.zeros(fractional.shape[0])
     for axis in range(3):
-        lower = grid_index[axis] / partitions[axis]
-        upper = (grid_index[axis] + 1) / partitions[axis]
+        if cuts is not None:
+            lower = float(cuts[axis][grid_index[axis]])
+            upper = float(cuts[axis][grid_index[axis] + 1])
+        else:
+            lower = grid_index[axis] / partitions[axis]
+            upper = (grid_index[axis] + 1) / partitions[axis]
         coordinate = fractional[:, axis]
 
         if periodic[axis]:
@@ -381,6 +389,7 @@ def add_overlap(
             partition.partitions,
             partition.periodic,
             heights,
+            cuts=partition.cuts,
         )
 
         core_mask = partition.owner == domain_id

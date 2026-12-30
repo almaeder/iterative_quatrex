@@ -105,12 +105,19 @@ def coarsen_partition(
     boundaries = xp.cumsum(counts)[:-1]
     core_indices = xp.split(order, [int(b) for b in boundaries])
 
+    coarse_cuts = (
+        tuple(c[::step].copy() for c, step in zip(partition.cuts, coarsening))
+        if partition.cuts is not None
+        else None
+    )
+
     return Partition(
         partitions=coarse_partitions,
         periodic=partition.periodic,
         origin=partition.origin,
         owner=coarse_owner,
         core_indices=core_indices,
+        cuts=coarse_cuts,
     )
 
 
@@ -230,6 +237,7 @@ def coarsen_overlap(
                 coarse_core.partitions,
                 coarse_core.periodic,
                 heights,
+                cuts=coarse_core.cuts,
             )
             full_dist[core_k] = 0.0
             dist = full_dist[extended]

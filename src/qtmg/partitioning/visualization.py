@@ -46,9 +46,17 @@ def _domain_corners(
         The 8 corners of the domain.
 
     """
-    grid = np.array(partition.partitions)
-    grid_index = np.array(partition.grid_index(domain_id))
-    fractional = (grid_index + _CORNERS) / grid
+    grid_index = partition.grid_index(domain_id)
+    if partition.cuts is not None:
+        fractional = np.column_stack(
+            [
+                partition.cuts[axis][grid_index[axis] + _CORNERS[:, axis]]
+                for axis in range(3)
+            ]
+        )
+    else:
+        grid = np.array(partition.partitions)
+        fractional = (np.array(grid_index) + _CORNERS) / grid
     return get_host(partition.origin) + fractional @ lattice_vectors
 
 

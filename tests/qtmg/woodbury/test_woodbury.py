@@ -275,3 +275,26 @@ def test_woodbury_output_rows_owns_buffer_and_clear_state(rhs_chunk_size):
         # Re-factorize without re-analyzing.
         ws.factorize(a0, update=cap, output_rows=slice(0, 8))
         xp.testing.assert_allclose(ws.solve(b), x_ref[:8, :], atol=1e-11)
+
+
+@pytest.mark.parametrize("solver_dtype", [xp.complex64, xp.float32])
+@pytest.mark.parametrize("rhs_chunk_size", [None, 2])
+def test_woodbury_fp32_mixed_precision(solver_dtype, rhs_chunk_size):
+    """fp32 base solver keeps W in fp32 and K in complex128 while solving complex128 RHS."""
+    n = 14
+    a0 = _tridiagonal_real(n).astype(solver_dtype).tocsc()
+    obc = _contact_obc_update(n, seed=31)
+    rng = np.random.default_rng(32)
+    b = xp.asarray(rng.standard_normal((n, 3)) + 1j * rng.standard_normal((n, 3)))
+    x_ref = xp.linalg.solve(a0.toarray().astype(xp.complex128) + obc.to_dense(), b)
+
+    with WoodburySolver(
+        SuperLU(matrix_dtype=solver_dtype), rhs_chunk_size=rhs_chunk_size
+    ) as ws:
+        ws.analyze(a0)
+        ws.factorize(a0, update=obc, output_rows=slice(0, 10))
+        assert ws._w is not None
+        assert ws._w.dtype == xp.complex64
+        assert ws._k_dtype == xp.complex128
+        x = ws.solve(b)
+        xp.testing.assert_allclose(x, x_ref[:10, :], rtol=1e-4, atol=1e-5)

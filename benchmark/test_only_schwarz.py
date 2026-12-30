@@ -83,6 +83,9 @@ def run_benchmark(
     split_reflected: bool = False,
     solver_factory: Callable[[], WFSolver] | None = None,
     subdomain_solver: str = "auto",
+    subdomain_precision: str = "fp64",
+    partition_balance: str = "uniform",
+    domain_owner_balance: str = "contiguous",
     grumps_options: dict[str, Any] | None = None,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
@@ -287,6 +290,8 @@ def run_benchmark(
                 overlap,
                 domain_size=dom_spec,
                 partitions=part_spec if dom_spec is None else None,
+                partition_balance=partition_balance,
+                domain_owner_balance=domain_owner_balance,
                 save_plot=save_partition_plots,
                 plot_path=device_out_dir,
             )
@@ -329,6 +334,7 @@ def run_benchmark(
                     woodbury_cap=woodbury_cap,
                     solver_factory=solver_factory,
                     subdomain_solver=subdomain_solver,
+                    subdomain_precision=subdomain_precision,
                     grumps_options=grumps_options,
                 )
             )
@@ -1078,6 +1084,37 @@ def _parse_args() -> argparse.Namespace:
         help="Direct solver used for Schwarz subdomains (default: auto).",
     )
     parser.add_argument(
+        "--subdomain-precision",
+        type=str,
+        choices=("fp64", "fp32"),
+        default="fp64",
+        help=(
+            "Floating-point precision for Schwarz subdomain direct solves "
+            "inside fp64 Block GMRES (default: fp64)."
+        ),
+    )
+    parser.add_argument(
+        "--partition-balance",
+        type=str,
+        choices=("uniform", "core", "extended"),
+        default="uniform",
+        help=(
+            "Axis cut-point balancing mode for domain decomposition: "
+            "'uniform' (default), 'core' (equal core orbitals), or "
+            "'extended' (equal core+overlap orbitals)."
+        ),
+    )
+    parser.add_argument(
+        "--domain-owner-balance",
+        type=str,
+        choices=("contiguous", "weighted"),
+        default="contiguous",
+        help=(
+            "Domain-to-rank assignment strategy: 'contiguous' (default) or "
+            "'weighted' (LPT bin-packing by extended domain size)."
+        ),
+    )
+    parser.add_argument(
         "--grumps-provider",
         type=str,
         choices=("auto", "lu", "subtree_lu", "sparse_ldlt", "team_ldlt"),
@@ -1134,15 +1171,15 @@ if __name__ == "__main__":
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         # ),
-        # Path(
-        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
-        # ),
+        Path(
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
         # ),
-        Path(
-            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x6x6"
-        ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x6x6"
+        # ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
         # ),
@@ -1182,6 +1219,9 @@ if __name__ == "__main__":
             split_contacts=args.split_contacts,
             split_reflected=args.split_reflected,
             subdomain_solver=args.subdomain_solver,
+            subdomain_precision=args.subdomain_precision,
+            partition_balance=args.partition_balance,
+            domain_owner_balance=args.domain_owner_balance,
             grumps_options=grumps_options,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
