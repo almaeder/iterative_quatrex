@@ -7,6 +7,7 @@ from qttools import NDArray, sparse, xp
 from qttools.comm.comm import _SubCommunicator
 from qttools.utils.mpi_utils import get_section_sizes
 from qttools.wave_function_solver import (
+    Grumps,
     SolverState,
     Strumpack,
     SuperLU,
@@ -14,6 +15,7 @@ from qttools.wave_function_solver import (
     configure_solver,
     cuDSS,
 )
+from qttools.wave_function_solver.grumps import grumps_available
 from qttools.wave_function_solver.strumpack import strumpack_available
 
 from .conftest import WFSolverSpec, nvmath_available
@@ -356,6 +358,15 @@ def test_configure_solver():
         ) as s_strumpack:
             assert isinstance(s_strumpack, Strumpack)
 
+    if grumps_available:
+        with configure_solver(
+            "grumps",
+            matrix_dtype=xp.float64,
+            matrix_property="symmetric_indefinite",
+            solver_options={"grumps_options": {"ReorderingMethod": "amd"}},
+        ) as s_grumps:
+            assert isinstance(s_grumps, Grumps)
+
     s_auto = configure_solver("auto")
     if xp.__name__ == "cupy" and nvmath_available:
         assert isinstance(s_auto, cuDSS)
@@ -407,6 +418,97 @@ def test_strumpack_real_system(n: int, m: int):
         x = solver.solve(b)
 
     assert x.shape == (n, m)
+    assert xp.allclose(a @ x, b, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    xp.__name__ != "cupy" or not grumps_available,
+    reason="Requires CuPy and GRUMPS shim library",
+)
+def test_grumps_pattern_change():
+    """Tests that GRUMPS rejects a changed sparsity pattern on factorize()."""
+    a1, b = _assemble_system(27, 3, sparse_format="csr", order="F")
+    a2 = (
+        a1 + sparse.diags([1.0 + 0.5j] * 26, offsets=1, shape=a1.shape, format="csr")
+    ).tocsr()
+
+    with Grumps() as solver:
+        solver.analyze(a1)
+        solver.factorize(a1)
+        x1 = solver.solve(b)
+        assert xp.allclose(a1 @ x1, b, atol=1e-6)
+
+        info = solver.get_factorization_info()
+        assert info["grumps_num_fronts"] > 0
+        assert info["grumps_largest_front"] > 0
+
+        assert a2.nnz != a1.nnz
+        with pytest.raises(ValueError, match="Sparsity pattern changed"):
+            solver.factorize(a2)
+
+        solver.analyze(a2)
+        solver.factorize(a2)
+        x2 = solver.solve(b)
+        assert xp.allclose(a2 @ x2, b, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    xp.__name__ != "cupy" or not grumps_available,
+    reason="Requires CuPy and GRUMPS shim library",
+)
+@pytest.mark.parametrize("provider", ["team_ldlt", "sparse_ldlt"])
+@pytest.mark.parametrize(
+    ("matrix_dtype", "matrix_property"),
+    [
+        (xp.float64, "symmetric_indefinite"),
+        (xp.complex128, "symmetric_indefinite"),
+        (xp.complex128, "hermitian_indefinite"),
+    ],
+)
+def test_grumps_ldlt_providers(provider: str, matrix_dtype, matrix_property: str):
+    """Tests GRUMPS LDL^T (real & complex symmetric) and LDL^H (Hermitian)."""
+    a, b = _assemble_system(27, 3, sparse_format="csr", order="F")
+    if matrix_dtype == xp.float64:
+        a = a.real.astype(xp.float64)
+        a = (a + a.T).tocsr()
+        b = b.real.astype(xp.float64, order="F")
+    elif matrix_property == "symmetric_indefinite":
+        a = (a + a.T).tocsr()
+    else:
+        a = (a + a.conj().T).tocsr()
+
+    with Grumps(
+        matrix_dtype=matrix_dtype,
+        matrix_property=matrix_property,
+        matrix_view="full",
+        grumps_options={"Provider": provider, "ReorderingMethod": "amd"},
+    ) as solver:
+        solver.analyze(a)
+        solver.factorize(a)
+        x = solver.solve(b)
+
+    assert x.shape == b.shape
+    assert xp.allclose(a @ x, b, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    xp.__name__ != "cupy" or not grumps_available,
+    reason="Requires CuPy and GRUMPS shim library",
+)
+def test_grumps_subtree_lu():
+    """Tests GRUMPS hybrid subtree LU provider on a general complex system."""
+    a, b = _assemble_system(27, 3, sparse_format="csr", order="F")
+    with Grumps(
+        matrix_dtype=xp.complex128,
+        matrix_property="general",
+        matrix_view="full",
+        grumps_options={"Provider": "subtree_lu", "ReorderingMethod": "amd"},
+    ) as solver:
+        solver.analyze(a)
+        solver.factorize(a)
+        x = solver.solve(b)
+
+    assert x.shape == b.shape
     assert xp.allclose(a @ x, b, atol=1e-6)
 
 
@@ -642,3 +744,160 @@ def test_cudss_user_perm_and_nd_tree():
         x_sub = solver.solve(b)
 
     assert xp.allclose(a @ x_sub, b, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    xp.__name__ != "cupy" or not grumps_available,
+    reason="Requires CuPy and GRUMPS shim library",
+)
+def test_grumps_partition_tree_with_perm():
+    """Tests GRUMPS in-memory partition_tree + partition_perm with team_ldlt."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    from quatrex.device.nested_dissection import (
+        atom_graph_from_cutoff,
+        nested_dissection_orbitals,
+    )
+
+    nx, ny, nz = 8, 3, 2
+    xs, ys, zs = np.meshgrid(
+        np.arange(nx, dtype=float),
+        np.arange(ny, dtype=float),
+        np.arange(nz, dtype=float),
+        indexing="ij",
+    )
+    coords = np.column_stack((xs.ravel(), ys.ravel(), zs.ravel()))
+    orbs_per_atom = np.full(len(coords), 2, dtype=np.int64)
+    n = int(orbs_per_atom.sum())
+
+    graph = atom_graph_from_cutoff(coords, cutoff=1.5)
+    nd = nested_dissection_orbitals(
+        atom_coordinates=coords,
+        orbitals_per_atom=orbs_per_atom,
+        max_depth=None,
+        graph=graph,
+        max_leaf_orbitals=16,
+    )
+    tree = np.asarray(
+        [(b.orb_start, b.orb_stop, b.parent) for b in nd.blocks], dtype=np.int64
+    )
+    perm = np.asarray(nd.orbital_perm, dtype=np.int64)
+
+    a_host = sp.kron(graph, np.ones((2, 2)), format="csr") + 20.0 * sp.eye(
+        n, format="csr"
+    )
+    a = sparse.csr_matrix(a_host.astype(np.float64))
+    b = xp.asarray(xp.random.rand(n, 4), dtype=xp.float64, order="F")
+
+    with configure_solver(
+        "grumps",
+        matrix_dtype=xp.float64,
+        matrix_property="symmetric_indefinite",
+        matrix_view="full",
+        solver_options={
+            "grumps_options": {
+                "Provider": "team_ldlt",
+                "ReorderingMethod": "partition_tree",
+            },
+            "partition_tree": tree,
+            "partition_perm": perm,
+        },
+    ) as solver:
+        solver.analyze(a)
+        info = solver.get_factorization_info()
+        assert info.get("lu_nnz", 0) > 0
+        assert info.get("grumps_num_fronts", 0) > 0
+        solver.factorize(a)
+        x = solver.solve(b)
+
+    assert x.shape == b.shape
+    assert xp.allclose(a @ x, b, atol=1e-6)
+
+
+@pytest.mark.mpi(min_size=2)
+@pytest.mark.skipif(
+    xp.__name__ != "cupy" or not grumps_available,
+    reason="Requires CuPy and GRUMPS shim library",
+)
+def test_distributed_grumps_team_ldlt_partition_tree():
+    """Tests distributed GRUMPS team_ldlt with partition_tree, perm, and subtrees."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    from quatrex.device.nested_dissection import (
+        atom_graph_from_cutoff,
+        nested_dissection_orbitals,
+    )
+
+    nx, ny, nz = 8, 3, 2
+    xs, ys, zs = np.meshgrid(
+        np.arange(nx, dtype=float),
+        np.arange(ny, dtype=float),
+        np.arange(nz, dtype=float),
+        indexing="ij",
+    )
+    coords = np.column_stack((xs.ravel(), ys.ravel(), zs.ravel()))
+    orbs_per_atom = np.full(len(coords), 2, dtype=np.int64)
+    n = int(orbs_per_atom.sum())
+
+    a_host, b_host, tree, perm = None, None, None, None
+    if comm.rank == 0:
+        graph = atom_graph_from_cutoff(coords, cutoff=1.5)
+        nd = nested_dissection_orbitals(
+            atom_coordinates=coords,
+            orbitals_per_atom=orbs_per_atom,
+            max_depth=None,
+            graph=graph,
+            max_leaf_orbitals=16,
+        )
+        tree = np.asarray(
+            [(b.orb_start, b.orb_stop, b.parent) for b in nd.blocks], dtype=np.int64
+        )
+        perm = np.asarray(nd.orbital_perm, dtype=np.int64)
+        a_host = (
+            sp.kron(graph, np.ones((2, 2)), format="csr")
+            + 20.0 * sp.eye(n, format="csr")
+        ).astype(np.float64)
+        rng = np.random.default_rng(42)
+        b_host = np.asfortranarray(rng.standard_normal((n, 4)))
+
+    a_host = comm.bcast(a_host, root=0)
+    b_host = comm.bcast(b_host, root=0)
+    tree = comm.bcast(tree, root=0)
+    perm = comm.bcast(perm, root=0)
+
+    section_sizes, _ = get_section_sizes(n, comm.size)
+    section_offsets = [sum(section_sizes[:i]) for i in range(comm.size + 1)]
+    local_rows = (section_offsets[comm.rank], section_offsets[comm.rank + 1])
+
+    a_local = sparse.csr_matrix(a_host[local_rows[0] : local_rows[1], :])
+    b_local = xp.asarray(
+        b_host[local_rows[0] : local_rows[1], :], dtype=xp.float64, order="F"
+    )
+
+    with configure_solver(
+        "grumps",
+        matrix_dtype=xp.float64,
+        matrix_property="symmetric_indefinite",
+        matrix_view="full",
+        comm=_SubCommunicator(comm),
+        local_rows=local_rows,
+        solver_options={
+            "grumps_options": {
+                "Provider": "team_ldlt",
+                "ReorderingMethod": "partition_tree",
+            },
+            "partition_tree": tree,
+            "partition_perm": perm,
+        },
+    ) as solver:
+        solver.analyze(a_local)
+        solver.factorize(a_local)
+        x_local = solver.solve(b_local)
+
+    x = xp.concatenate(comm.allgather(x_local), axis=0)
+    a_full = sparse.csr_matrix(a_host)
+    b_full = xp.asarray(b_host, dtype=xp.float64, order="F")
+    assert x.shape == (n, 4)
+    assert xp.allclose(a_full @ x, b_full, atol=1e-6)

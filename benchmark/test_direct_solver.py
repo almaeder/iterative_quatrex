@@ -20,6 +20,7 @@ from common import (
     append_direct_result_csv,
     distributed_col_norms,
     max_time_across_ranks,
+    parse_grumps_cli_options,
     print_memory_usage,
     sync_and_barrier,
     timed_woodbury_recover,
@@ -45,6 +46,7 @@ from qttools.comm.comm import _SubCommunicator
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool, get_host
 from qttools.wave_function_solver import (
+    Grumps,
     PETSc,
     Strumpack,
     SuperLU,
@@ -81,6 +83,7 @@ def _resolve_solver_class(
     key = solver_name.strip().lower()
     mapping: dict[str, type[WFSolver]] = {
         "cudss": cuDSS,
+        "grumps": Grumps,
         "petsc": PETSc,
         "strumpack": Strumpack,
         "superlu": SuperLU,
@@ -153,6 +156,9 @@ def _create_direct_solver(
     cudss_threading_lib: str | None = None,
     cudss_user_perm: np.ndarray | None = None,
     cudss_user_nd_tree: np.ndarray | None = None,
+    grumps_options: dict[str, Any] | None = None,
+    grumps_partition_tree: np.ndarray | None = None,
+    grumps_partition_perm: np.ndarray | None = None,
 ) -> WFSolver:
     """Instantiates a configured ``WFSolver`` for serial or distributed execution."""
     subcomm = system.comm
@@ -184,6 +190,13 @@ def _create_direct_solver(
         solver_options["strumpack_args"] = (
             DEFAULT_STRUMPACK_ARGS if strumpack_args is None else strumpack_args
         )
+    if solver_name == "grumps":
+        if grumps_options is not None:
+            solver_options["grumps_options"] = dict(grumps_options)
+        if grumps_partition_tree is not None:
+            solver_options["partition_tree"] = grumps_partition_tree
+        if grumps_partition_perm is not None:
+            solver_options["partition_perm"] = grumps_partition_perm
 
     return configure_solver(
         solver_name,
@@ -206,19 +219,12 @@ def _compute_max_rel_res(
     if rhs.shape[1] == 0:
         return 0.0
     a_full = a_mat.expand_symmetry() if a_mat.symmetry is not None else a_mat
-    phi_global = (
-        subcomm.all_gather_v(xp.ascontiguousarray(phi), axis=0)
-        if subcomm.size > 1
-        else phi
-    )
     try:
-        residual = a_full @ phi_global - rhs
+        residual = a_full @ phi - rhs
         res_norms = distributed_col_norms(residual, subcomm)
         rhs_norms = distributed_col_norms(rhs, subcomm)
         max_rel_res = float(get_host(xp.max(res_norms / rhs_norms)))
     finally:
-        if phi_global is not phi:
-            del phi_global
         if a_full is not a_mat:
             del a_full
     return max_rel_res
@@ -246,6 +252,8 @@ def run_benchmark(
     cudss_nd_leaf_size: int = 2048,
     cudss_host_nthreads: int | None = None,
     cudss_threading_lib: str | None = None,
+    grumps_options: dict[str, Any] | None = None,
+    grumps_nd_leaf_size: int = 1024,
 ) -> Path | None:
     """Benchmarks direct wave function solver phases across energy points.
 
@@ -376,6 +384,27 @@ def run_benchmark(
         cudss_user_perm: np.ndarray | None = None
         cudss_user_nd_tree: np.ndarray | None = None
         effective_nd_nlevels = cudss_nd_nlevels
+        effective_grumps_options = (
+            dict(grumps_options) if grumps_options is not None else None
+        )
+        grumps_partition_tree: np.ndarray | None = None
+        grumps_partition_perm: np.ndarray | None = None
+
+        use_grumps_geometric = solver_label == "grumps" and (
+            (
+                effective_grumps_options is not None
+                and str(effective_grumps_options.get("ReorderingMethod", "")).lower()
+                == "geometric"
+            )
+            or (
+                (
+                    effective_grumps_options is None
+                    or "ReorderingMethod" not in effective_grumps_options
+                )
+                and subcomm.size > 1
+            )
+        )
+
         if solver_label == "cudss" and cudss_reordering == "geometric":
             _log_phase(
                 t_run0,
@@ -429,6 +458,52 @@ def run_benchmark(
                 f"leaves={n_cudss_leaves} [{int(cudss_leaf_sizes.min())}..{int(cudss_leaf_sizes.max())}], "
                 f"root_sep={root_sep})",
             )
+        elif use_grumps_geometric:
+            _log_phase(
+                t_run0,
+                "Computing centered geometric nested dissection for GRUMPS...",
+            )
+            t_graph0 = time.perf_counter()
+            orbitals_per_atom = np.diff(
+                np.asarray(get_host(system.device.orbital_offsets), dtype=np.int64)
+            )
+            atom_graph = atom_graph_from_dcsx(
+                [system.qtbm.bare_system_matrix], orbitals_per_atom
+            )
+            t_graph = max_time_across_ranks(time.perf_counter() - t_graph0, subcomm)
+
+            t_nd0 = time.perf_counter()
+            nd = nested_dissection_orbitals(
+                atom_coordinates=system.device.atom_coordinates,
+                orbitals_per_atom=orbitals_per_atom,
+                max_depth=None,
+                graph=atom_graph,
+                max_leaf_orbitals=grumps_nd_leaf_size,
+                complete_depth=None,
+            )
+            grumps_partition_perm = np.ascontiguousarray(
+                nd.orbital_perm, dtype=np.int64
+            )
+            grumps_partition_tree = np.ascontiguousarray(
+                [(b.orb_start, b.orb_stop, b.parent) for b in nd.blocks],
+                dtype=np.int64,
+            )
+            if effective_grumps_options is None:
+                effective_grumps_options = {}
+            effective_grumps_options["ReorderingMethod"] = "partition_tree"
+            t_nd = max_time_across_ranks(time.perf_counter() - t_nd0, subcomm)
+            root_sep = (
+                int(nd.blocks[-1].orb_stop - nd.blocks[-1].orb_start)
+                if nd.blocks
+                else 0
+            )
+            _log_phase(
+                t_run0,
+                f"Geometric ND for GRUMPS done in {t_graph + t_nd:.2f}s "
+                f"(graph={t_graph:.2f}s, nd={t_nd:.2f}s, "
+                f"nodes={len(nd.blocks)}, leaves={nd.n_leaves}, "
+                f"target_leaf={grumps_nd_leaf_size}, root_sep={root_sep})",
+            )
 
         with _create_direct_solver(
             solver_label,
@@ -444,6 +519,9 @@ def run_benchmark(
             cudss_threading_lib=cudss_threading_lib,
             cudss_user_perm=cudss_user_perm,
             cudss_user_nd_tree=cudss_user_nd_tree,
+            grumps_options=effective_grumps_options,
+            grumps_partition_tree=grumps_partition_tree,
+            grumps_partition_perm=grumps_partition_perm,
         ) as solver:
             for energy in energy_list:
                 sync_and_barrier(subcomm)
@@ -488,6 +566,9 @@ def run_benchmark(
                             cudss_threading_lib=cudss_threading_lib,
                             cudss_user_perm=cudss_user_perm,
                             cudss_user_nd_tree=cudss_user_nd_tree,
+                            grumps_options=effective_grumps_options,
+                            grumps_partition_tree=grumps_partition_tree,
+                            grumps_partition_perm=grumps_partition_perm,
                         ) as w_solver:
                             w_solver.analyze(a_sp)
                             w_solver.factorize(a_sp)
@@ -891,7 +972,7 @@ def _parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=["cudss"],
-        choices=("auto", "cudss", "petsc", "superlu", "thomas", "strumpack"),
+        choices=("auto", "cudss", "grumps", "petsc", "superlu", "thomas", "strumpack"),
         help="Direct solver(s) to benchmark (default: auto).",
     )
     parser.add_argument(
@@ -993,6 +1074,57 @@ def _parse_args() -> argparse.Namespace:
             "or 'auto' to locate it from CUDSS_THREADING_LIB / CUDSS_LIB_DIR."
         ),
     )
+    parser.add_argument(
+        "--grumps-provider",
+        type=str,
+        choices=("auto", "lu", "subtree_lu", "sparse_ldlt", "team_ldlt"),
+        default=None,
+        help="Override GRUMPS factorization provider.",
+    )
+    parser.add_argument(
+        "--grumps-reordering",
+        type=str,
+        choices=(
+            "geometric",
+            "amd",
+            "md",
+            "metis",
+            "natural",
+            "band_envelope",
+            "band_separator",
+            "block_separator",
+            "ordered",
+            "partition_tree",
+        ),
+        default=None,
+        help=(
+            "Override GRUMPS ReorderingMethod (default: geometric for "
+            "distributed runs, amd for single-rank)."
+        ),
+    )
+    parser.add_argument(
+        "--grumps-nd-leaf-size",
+        type=int,
+        default=1024,
+        help=(
+            "Target maximum orbitals per geometric ND leaf for GRUMPS "
+            "(default: 1024)."
+        ),
+    )
+    parser.add_argument(
+        "--grumps-precision",
+        type=str,
+        choices=("fp32", "fp64"),
+        default=None,
+        help="Override GRUMPS factor precision (default: fp64).",
+    )
+    parser.add_argument(
+        "--grumps-option",
+        action="append",
+        dest="grumps_extra_options",
+        default=None,
+        help="Additional GRUMPS option as KEY=VALUE (repeatable).",
+    )
     return parser.parse_args()
 
 
@@ -1021,11 +1153,21 @@ if __name__ == "__main__":
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
         # ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x6x6"
+        # ),
     ]
     energies = (
         args.energies
         if args.energies is not None
         else [float(e) for e in np.linspace(args.e_min, args.e_max, args.n_energies)]
+    )
+
+    grumps_options = parse_grumps_cli_options(
+        provider=args.grumps_provider,
+        reordering=args.grumps_reordering,
+        precision=args.grumps_precision,
+        extra_options=args.grumps_extra_options,
     )
 
     for idx, path in enumerate(device_paths):
@@ -1048,4 +1190,6 @@ if __name__ == "__main__":
             cudss_nd_leaf_size=args.cudss_nd_leaf_size,
             cudss_host_nthreads=args.cudss_host_nthreads,
             cudss_threading_lib=args.cudss_threading_lib,
+            grumps_options=grumps_options,
+            grumps_nd_leaf_size=args.grumps_nd_leaf_size,
         )

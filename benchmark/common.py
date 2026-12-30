@@ -25,7 +25,7 @@ from qttools.comm.comm import _SubCommunicator
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool, get_host, synchronize_device
 from qttools.utils.memory_utils import _get_host_meminfo
-from qttools.wave_function_solver import SuperLU, cuDSS
+from qttools.wave_function_solver import Grumps, PETSc, Strumpack, SuperLU, cuDSS
 from qttools.wave_function_solver.solver import WFSolver
 
 # Ensure sibling generate.py is importable regardless of cwd.
@@ -134,12 +134,37 @@ def default_solver_factory() -> Callable[[], WFSolver]:
     return cuDSS if xp.__name__ == "cupy" else SuperLU
 
 
+def parse_grumps_cli_options(
+    *,
+    provider: str | None = None,
+    reordering: str | None = None,
+    precision: str | None = None,
+    extra_options: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Builds a `grumps_options` dict from CLI flags (`--grumps-*`)."""
+    opts: dict[str, Any] = {}
+    if provider is not None:
+        opts["Provider"] = provider
+    if reordering is not None:
+        opts["ReorderingMethod"] = reordering
+    if precision is not None:
+        opts["Precision"] = precision
+    for item in extra_options or ():
+        if "=" not in item:
+            raise ValueError(f"Invalid --grumps-option '{item}'; expected KEY=VALUE.")
+        k, v = item.split("=", 1)
+        opts[k.strip()] = v.strip()
+    return opts or None
+
+
 def resolve_schwarz_dtypes_and_solver_factory(
     system: BenchmarkSystem,
     *,
     cap_strength: float,
     woodbury_cap: bool,
     solver_factory: Callable[[], WFSolver] | None = None,
+    subdomain_solver: str = "auto",
+    grumps_options: dict[str, Any] | None = None,
 ) -> tuple[bool, Any, Callable[[], WFSolver]]:
     """Resolves Schwarz preconditioner dtype and optimal subdomain direct solver factory."""
     cap_val = float(cap_strength)
@@ -163,9 +188,13 @@ def resolve_schwarz_dtypes_and_solver_factory(
     solver_is_complex = (not base_is_real) or (cap_val != 0.0 and not woodbury_cap)
     solver_dtype = xp.complex128 if solver_is_complex else xp.float64
 
+    solver_key = subdomain_solver.strip().lower()
+    if solver_key == "auto":
+        solver_key = "cudss" if xp.__name__ == "cupy" else "superlu"
+
     if solver_factory is not None:
         subdomain_solver_factory = solver_factory
-    elif xp.__name__ == "cupy":
+    elif solver_key == "cudss":
         if bare_subdomain:
             m_prop = "symmetric_indefinite" if base_is_real else "hermitian_indefinite"
             m_view = "upper"
@@ -187,10 +216,45 @@ def resolve_schwarz_dtypes_and_solver_factory(
                 matrix_view=_view,
             )
 
-    else:
+    elif solver_key == "grumps":
+        if bare_subdomain:
+            m_prop = "symmetric_indefinite" if base_is_real else "hermitian_indefinite"
+        elif complex_symmetric_cap:
+            # Real symmetric A_0 + imaginary diagonal CAP i*D is
+            # complex symmetric (A^T = A), enabling GRUMPS complex LDL^T.
+            m_prop = "symmetric_indefinite"
+        else:
+            m_prop = "general"
+        g_opts = dict(grumps_options) if grumps_options is not None else None
+
+        def subdomain_solver_factory(
+            _dtype=solver_dtype, _prop=m_prop, _opts=g_opts
+        ) -> WFSolver:
+            return Grumps(
+                matrix_dtype=_dtype,
+                matrix_property=_prop,
+                matrix_view="full",
+                grumps_options=_opts,
+            )
+
+    elif solver_key == "strumpack":
+
+        def subdomain_solver_factory(_dtype=solver_dtype) -> WFSolver:
+            return Strumpack(matrix_dtype=_dtype)
+
+    elif solver_key == "petsc":
+        petsc_opts = system.config.electron.solver.petsc_options
+
+        def subdomain_solver_factory(_dtype=solver_dtype, _opts=petsc_opts) -> WFSolver:
+            return PETSc(matrix_dtype=_dtype, petsc_options=_opts)
+
+    elif solver_key == "superlu":
 
         def subdomain_solver_factory(_dtype=solver_dtype) -> WFSolver:
             return SuperLU(matrix_dtype=_dtype)
+
+    else:
+        raise ValueError(f"Unknown Schwarz subdomain solver: '{subdomain_solver}'.")
 
     return precond_is_complex, precond_dtype, subdomain_solver_factory
 

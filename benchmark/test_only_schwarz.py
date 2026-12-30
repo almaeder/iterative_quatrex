@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -26,6 +27,7 @@ from common import (
     infer_partitions,
     max_time_across_ranks,
     parse_domain_size,
+    parse_grumps_cli_options,
     parse_partitions,
     prepare_rhs_for_precond,
     print_memory_usage,
@@ -80,6 +82,8 @@ def run_benchmark(
     split_contacts: bool = False,
     split_reflected: bool = False,
     solver_factory: Callable[[], WFSolver] | None = None,
+    subdomain_solver: str = "auto",
+    grumps_options: dict[str, Any] | None = None,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
     append: bool = False,
@@ -324,6 +328,8 @@ def run_benchmark(
                     cap_strength=cap_val,
                     woodbury_cap=woodbury_cap,
                     solver_factory=solver_factory,
+                    subdomain_solver=subdomain_solver,
+                    grumps_options=grumps_options,
                 )
             )
 
@@ -1064,6 +1070,51 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable CuPy PeakMemoryHook during timed phases.",
     )
+    parser.add_argument(
+        "--subdomain-solver",
+        type=str,
+        choices=("auto", "cudss", "grumps", "strumpack", "superlu", "petsc"),
+        default="auto",
+        help="Direct solver used for Schwarz subdomains (default: auto).",
+    )
+    parser.add_argument(
+        "--grumps-provider",
+        type=str,
+        choices=("auto", "lu", "subtree_lu", "sparse_ldlt", "team_ldlt"),
+        default=None,
+        help="Override GRUMPS factorization provider when --subdomain-solver grumps.",
+    )
+    parser.add_argument(
+        "--grumps-reordering",
+        type=str,
+        choices=(
+            "amd",
+            "md",
+            "metis",
+            "natural",
+            "band_envelope",
+            "band_separator",
+            "block_separator",
+            "ordered",
+            "partition_tree",
+        ),
+        default=None,
+        help="Override GRUMPS ReorderingMethod (default: amd).",
+    )
+    parser.add_argument(
+        "--grumps-precision",
+        type=str,
+        choices=("fp32", "fp64"),
+        default=None,
+        help="Override GRUMPS factor precision (default: fp64).",
+    )
+    parser.add_argument(
+        "--grumps-option",
+        action="append",
+        dest="grumps_extra_options",
+        default=None,
+        help="Additional GRUMPS option as KEY=VALUE (repeatable).",
+    )
     return parser.parse_args()
 
 
@@ -1083,11 +1134,17 @@ if __name__ == "__main__":
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/6nm_experiment"
         # ),
-        Path(
-            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
-        ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        # ),
         # Path(
         #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/24nm_experiment"
+        # ),
+        Path(
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x6x6"
+        ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x9x9"
         # ),
     ]
     energies = (
@@ -1100,6 +1157,13 @@ if __name__ == "__main__":
         args.domain_size
         if args.domain_size is not None
         else (None if args.partitions is not None else [(50.0, None, None)])
+    )
+
+    grumps_options = parse_grumps_cli_options(
+        provider=args.grumps_provider,
+        reordering=args.grumps_reordering,
+        precision=args.grumps_precision,
+        extra_options=args.grumps_extra_options,
     )
 
     for idx, path in enumerate(device_paths):
@@ -1117,6 +1181,8 @@ if __name__ == "__main__":
             woodbury_rhs_chunk_size=args.woodbury_rhs_chunk_size,
             split_contacts=args.split_contacts,
             split_reflected=args.split_reflected,
+            subdomain_solver=args.subdomain_solver,
+            grumps_options=grumps_options,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
             append=args.append or (args.csv_path is not None and idx > 0),

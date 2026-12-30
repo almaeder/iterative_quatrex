@@ -4,6 +4,7 @@
 
 from qttools.wave_function_solver.configure import configure_solver
 from qttools.wave_function_solver.cudss import cuDSS
+from qttools.wave_function_solver.grumps import Grumps
 from qttools.wave_function_solver.petsc import PETSc
 from qttools.wave_function_solver.solver import (
     MATRIX_DTYPES,
@@ -17,6 +18,7 @@ from qttools.wave_function_solver.superlu import SuperLU
 from qttools.wave_function_solver.thomas import Thomas
 
 __all__ = [
+    "Grumps",
     "MATRIX_DTYPES",
     "MATRIX_PROPERTIES",
     "MATRIX_VIEWS",

@@ -7,6 +7,7 @@ import pytest
 
 from qttools import xp
 from qttools.wave_function_solver import (
+    Grumps,
     PETSc,
     Strumpack,
     SuperLU,
@@ -14,6 +15,7 @@ from qttools.wave_function_solver import (
     WFSolver,
     cuDSS,
 )
+from qttools.wave_function_solver.grumps import grumps_available
 from qttools.wave_function_solver.strumpack import strumpack_available
 
 NUM_ROWS = [
@@ -107,6 +109,21 @@ SOLVER_SPECS = [
             pytest.mark.skipif(
                 not strumpack_available, reason="Requires STRUMPACK shim library"
             )
+        ],
+    ),
+    pytest.param(
+        WFSolverSpec(
+            solver_type=Grumps,
+            order="F",
+            supports_symmetric_upper=False,
+            supports_hermitian_upper=False,
+        ),
+        id="grumps",
+        marks=[
+            pytest.mark.skipif(
+                not grumps_available, reason="Requires GRUMPS shim library"
+            ),
+            pytest.mark.skipif(xp.__name__ != "cupy", reason="Requires cupy backend"),
         ],
     ),
     pytest.param(

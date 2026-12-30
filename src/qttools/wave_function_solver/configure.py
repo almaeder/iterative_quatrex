@@ -8,6 +8,7 @@ from qttools import xp
 from qttools.comm import comm as quatrex_comm
 from qttools.comm.comm import _SubCommunicator
 from qttools.wave_function_solver.cudss import cuDSS, cudss_available
+from qttools.wave_function_solver.grumps import Grumps
 from qttools.wave_function_solver.petsc import PETSc, petsc_available
 from qttools.wave_function_solver.solver import WFSolver
 from qttools.wave_function_solver.strumpack import Strumpack
@@ -95,7 +96,7 @@ def configure_solver(
     Parameters
     ----------
     solver_name : str
-        Name of the direct solver: ``"cudss"``, ``"petsc"``,
+        Name of the direct solver: ``"cudss"``, ``"grumps"``, ``"petsc"``,
         ``"strumpack"``, ``"superlu"``, ``"thomas"``, or ``"auto"``.
     matrix_dtype : xp.dtype or type or str, optional
         The data type of the system matrix. Default is
@@ -139,9 +140,14 @@ def configure_solver(
     if solver_name != "strumpack":
         opts.pop("strumpack_options", None)
         opts.pop("strumpack_args", None)
+    if solver_name != "grumps":
+        opts.pop("grumps_options", None)
+        opts.pop("partition_tree", None)
+        opts.pop("partition_perm", None)
 
     solvers: dict[str, type[WFSolver]] = {
         "cudss": cuDSS,
+        "grumps": Grumps,
         "petsc": PETSc,
         "strumpack": Strumpack,
         "superlu": SuperLU,
