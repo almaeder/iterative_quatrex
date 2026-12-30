@@ -14,6 +14,7 @@ from qtmg.basis.mode_selector import (
 from qttools import NDArray, sparse, xp
 from qttools.kernels import linalg
 from qttools.profiling import Profiler
+from qttools.utils.gpu_utils import free_mempool
 from qttools.wave_function_solver.solver import WFSolver
 
 profiler = Profiler()
@@ -335,7 +336,11 @@ class ShiftInvertEigenSolver(LocalEigenSolver):
     Does not require :math:`B` to be positive definite or :math:`A` to be
     Hermitian. Factorizes :math:`A - \\sigma B` once per domain via the
     supplied ``WFSolver`` and reuses that factorization across all Krylov
-    matvecs.
+    matvecs. When ``solver`` uses a real ``matrix_dtype`` (e.g.
+    ``float64`` with ``matrix_view="upper"`` for real symmetric
+    :math:`(A, B)` and real :math:`\\sigma`), the shifted matrix is
+    assembled and factorized in real arithmetic to reduce memory and
+    factorization time.
 
     Parameters
     ----------
@@ -417,50 +422,93 @@ class ShiftInvertEigenSolver(LocalEigenSolver):
                 vals, vecs = filter_eigenpairs(vals, vecs, self.selector)
             return vals, vecs
 
-        # Krylov-Schur uses complex Hessenberg/QR arithmetic uniformly.
+        # Krylov-Schur uses complex Hessenberg/QR arithmetic uniformly, while
+        # the shifted linear solver matches wf_solver.matrix_dtype (allowing
+        # real symmetric/upper factorizations for real (A, B, shift)).
         work_dtype = xp.dtype(xp.complex128)
-        lhs_c = lhs.astype(work_dtype).tocsc()
-        if rhs is None:
-            rhs_c = None
-            m_sigma = (
-                lhs_c - self.shift * sparse.eye(n_k, dtype=work_dtype, format="csc")
-            ).tocsc()
-        else:
-            rhs_c = rhs.astype(work_dtype).tocsr()
-            m_sigma = (lhs_c - self.shift * rhs_c.tocsc()).tocsc()
-
-        wf_solver = self.solver() if callable(self.solver) else self.solver
+        owns_solver = callable(self.solver)
+        wf_solver = self.solver() if owns_solver else self.solver
         if not isinstance(wf_solver, WFSolver):
             raise TypeError("solver factory must return a WFSolver instance.")
 
+        solver_dtype = xp.dtype(wf_solver.matrix_dtype)
+        solver_is_real = not bool(xp.issubdtype(solver_dtype, xp.complexfloating))
+        shift_complex = complex(self.shift)
+        if solver_is_real and (
+            xp.iscomplexobj(lhs)
+            or (rhs is not None and xp.iscomplexobj(rhs))
+            or shift_complex.imag != 0.0
+        ):
+            if owns_solver:
+                wf_solver.close()
+            raise ValueError(
+                f"Real-valued solver dtype ({solver_dtype}) cannot be used with "
+                "complex lhs, rhs, or shift."
+            )
+
+        shift_val = shift_complex.real if solver_is_real else self.shift
+        lhs_s = lhs.astype(solver_dtype, copy=False).tocsc()
+        if rhs is None:
+            rhs_s = None
+            m_sigma = (
+                lhs_s - shift_val * sparse.eye(n_k, dtype=solver_dtype, format="csc")
+            ).tocsc()
+        else:
+            rhs_s = rhs.astype(solver_dtype, copy=False).tocsr()
+            m_sigma = (lhs_s - shift_val * rhs_s.tocsc()).tocsc()
+        del lhs_s
+
         fmt = wf_solver.preferred_format
-        m_sigma = m_sigma.asformat(fmt)
+        if wf_solver.matrix_view == "upper":
+            m_sigma = sparse.triu(m_sigma, format=fmt)
+        elif wf_solver.matrix_view == "lower":
+            m_sigma = sparse.tril(m_sigma, format=fmt)
+        else:
+            m_sigma = m_sigma.asformat(fmt)
         if fmt == "csr":
             m_sigma.indptr = m_sigma.indptr.astype(xp.int32, copy=False)
             m_sigma.indices = m_sigma.indices.astype(xp.int32, copy=False)
 
-        # Perform symbolic analysis and numerical factorization for this domain.
-        wf_solver.analyze(m_sigma)
-        wf_solver.factorize(m_sigma)
+        try:
+            # Perform symbolic analysis and numerical factorization for this domain.
+            wf_solver.analyze(m_sigma)
+            wf_solver.factorize(m_sigma)
 
-        def apply_op(v: NDArray) -> NDArray:
-            rhs_v = rhs_c @ v if rhs_c is not None else v
-            return wf_solver.solve(rhs_v)
+            if solver_is_real:
 
-        ncv = (
-            self.ncv
-            if self.ncv is not None
-            else max(2 * self.n_modes + 10, self.n_modes + 20)
-        )
-        mu, vecs = _krylov_schur(
-            apply_op,
-            n=n_k,
-            n_modes=self.n_modes,
-            ncv=ncv,
-            tol=self.tol,
-            max_restarts=self.max_restarts,
-            dtype=work_dtype,
-        )
+                def apply_op(v: NDArray) -> NDArray:
+                    v_ri = xp.stack((v.real, v.imag), axis=1).astype(
+                        solver_dtype, copy=False
+                    )
+                    rhs_v = rhs_s @ v_ri if rhs_s is not None else v_ri
+                    sol_ri = wf_solver.solve(rhs_v)
+                    return sol_ri[:, 0] + 1j * sol_ri[:, 1]
+
+            else:
+
+                def apply_op(v: NDArray) -> NDArray:
+                    rhs_v = rhs_s @ v if rhs_s is not None else v
+                    return wf_solver.solve(rhs_v)
+
+            ncv = (
+                self.ncv
+                if self.ncv is not None
+                else max(2 * self.n_modes + 10, self.n_modes + 20)
+            )
+            mu, vecs = _krylov_schur(
+                apply_op,
+                n=n_k,
+                n_modes=self.n_modes,
+                ncv=ncv,
+                tol=self.tol,
+                max_restarts=self.max_restarts,
+                dtype=work_dtype,
+            )
+        finally:
+            if owns_solver:
+                wf_solver.close()
+            del m_sigma
+            free_mempool()
 
         valid = xp.abs(mu) > 0
         if not bool(xp.all(valid)):

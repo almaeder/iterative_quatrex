@@ -65,6 +65,7 @@ from qttools.comm import comm
 from qttools.comm.comm import _SubCommunicator
 from qttools.profiling import Profiler
 from qttools.utils.gpu_utils import free_mempool, get_host
+from qttools.wave_function_solver import SuperLU, cuDSS
 from qttools.wave_function_solver.solver import WFSolver
 
 
@@ -344,9 +345,25 @@ def run_benchmark(
         print_path=device_out_dir / f"two_level_benchmark_{system.name}_{run_tag}.out",
     )
 
-    eigen_solver_factory = (
-        default_solver_factory() if solver_factory is None else solver_factory
-    )
+    if solver_factory is not None:
+        eigen_solver_factory = solver_factory
+    elif system.bare_system_matrix_is_real:
+        if xp.__name__ == "cupy":
+
+            def eigen_solver_factory() -> WFSolver:
+                return cuDSS(
+                    matrix_dtype=xp.float64,
+                    matrix_property="symmetric_indefinite",
+                    matrix_view="upper",
+                )
+
+        else:
+
+            def eigen_solver_factory() -> WFSolver:
+                return SuperLU(matrix_dtype=xp.float64)
+
+    else:
+        eigen_solver_factory = default_solver_factory()
 
     min_e, max_e = min(energy_list), max(energy_list)
     mid_energy = 0.5 * (min_e + max_e)
@@ -1382,8 +1399,14 @@ if __name__ == "__main__":
         # Path(
         #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_9072a_78912o"
         # ),
+        # Path(
+        #     "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
+        # ),
+        # Path(
+        #     "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/mos2_devices/12nm_experiment"
+        # ),
         Path(
-            "/capstor/store/cscs/pasc/c33/iterative_solver_investigation/data/device_MoS2HfO2_21600a_178560o"
+            "/ritom/scratch/cscs/amaeder/iwcn_width_scaling/fake_silicon_devices/dev_30x6x6"
         ),
     ]
     energies = (
