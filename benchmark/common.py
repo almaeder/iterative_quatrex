@@ -5,7 +5,7 @@
 import csv
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -166,6 +166,8 @@ def resolve_schwarz_dtypes_and_solver_factory(
     subdomain_solver: str = "auto",
     subdomain_precision: str = "fp64",
     grumps_options: dict[str, Any] | None = None,
+    grumps_partition_trees: Sequence[np.ndarray] | None = None,
+    grumps_partition_perms: Sequence[np.ndarray] | None = None,
 ) -> tuple[bool, Any, Callable[[], WFSolver]]:
     """Resolves Schwarz preconditioner dtype and optimal subdomain direct solver factory."""
     prec_key = subdomain_precision.strip().lower()
@@ -235,16 +237,47 @@ def resolve_schwarz_dtypes_and_solver_factory(
             m_prop = "symmetric_indefinite"
         else:
             m_prop = "general"
-        g_opts = dict(grumps_options) if grumps_options is not None else None
+        g_opts = dict(grumps_options) if grumps_options is not None else {}
+        if prec_key == "fp32":
+            g_opts.setdefault("Precision", "fp32")
+        else:
+            # FP64 Schwarz subdomain preconditioner solves do not need
+            # internal SpMV residual verification / FGMRES refinement.
+            g_opts.setdefault("DirectApply", True)
+        if grumps_partition_trees is not None:
+            g_opts["ReorderingMethod"] = "partition_tree"
+        grumps_dtype = xp.complex128 if solver_is_complex else xp.float64
+        g_opts_final = g_opts or None
+        trees_list = (
+            list(grumps_partition_trees) if grumps_partition_trees is not None else None
+        )
+        perms_list = (
+            list(grumps_partition_perms) if grumps_partition_perms is not None else None
+        )
+        next_idx = [0]
 
         def subdomain_solver_factory(
-            _dtype=solver_dtype, _prop=m_prop, _opts=g_opts
+            _dtype=grumps_dtype,
+            _prop=m_prop,
+            _opts=g_opts_final,
+            _trees=trees_list,
+            _perms=perms_list,
+            _next_idx=next_idx,
         ) -> WFSolver:
+            tree_k = None
+            perm_k = None
+            if _trees is not None and len(_trees) > 0:
+                k = _next_idx[0] % len(_trees)
+                _next_idx[0] += 1
+                tree_k = _trees[k]
+                perm_k = _perms[k] if _perms is not None else None
             return Grumps(
                 matrix_dtype=_dtype,
                 matrix_property=_prop,
                 matrix_view="full",
                 grumps_options=_opts,
+                partition_tree=tree_k,
+                partition_perm=perm_k,
             )
 
     elif solver_key == "strumpack":
@@ -501,7 +534,11 @@ def extract_factorize_breakdown(
             t_red += float(call_time)
         elif label == "SchwarzPreconditioner: extract_submatrices":
             t_ext += float(call_time)
-        elif label in ("cuDSS: factorization", "SuperLU: factorization"):
+        elif label in (
+            "cuDSS: factorization",
+            "GRUMPS: factorization",
+            "SuperLU: factorization",
+        ):
             t_cudss += float(call_time)
         elif label == "WoodburySolver: compute_w_vw":
             t_wb_w += float(call_time)
@@ -565,7 +602,7 @@ def extract_solve_breakdown(
     t_recon = 0.0
 
     for _ts, _depth, label, call_time, _after in events:
-        if label in ("cuDSS: solve", "SuperLU: solve"):
+        if label in ("cuDSS: solve", "GRUMPS: solve", "SuperLU: solve"):
             t_cudss += float(call_time)
         elif label == "WoodburySolver: solve":
             t_wb_total += float(call_time)

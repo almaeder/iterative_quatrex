@@ -56,14 +56,76 @@ from qtmg.schwarz.schwarz import SchwarzPreconditioner
 from qttools import xp
 from qttools.comm import comm
 from qttools.profiling import Profiler
-from qttools.utils.gpu_utils import free_mempool
+from qttools.utils.gpu_utils import free_mempool, get_host
 from qttools.wave_function_solver.solver import WFSolver
+from quatrex.device.nested_dissection import (
+    atom_graph_from_dcsx,
+    nested_dissection_orbitals,
+)
 
 
 def _parse_chunk_size(val: str) -> int | None:
     if val.strip().lower() in ("none", "all", "0"):
         return None
     return int(val)
+
+
+def _build_grumps_subdomain_nd(
+    system: BenchmarkSystem,
+    overlapping: Any,
+    redistributor: Any,
+    *,
+    atom_graph: Any,
+    orbitals_per_atom: np.ndarray,
+    atom_of_orb: np.ndarray,
+    leaf_size: int = 1024,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Builds per-subdomain geometric ND ``(partition_tree, partition_perm)`` for GRUMPS."""
+    local_domains = (
+        list(redistributor.local_domain_ids)
+        if redistributor is not None
+        else list(range(overlapping.n_domains))
+    )
+    atom_coords = np.asarray(get_host(system.device.atom_coordinates), dtype=np.float64)
+    trees: list[np.ndarray] = []
+    perms: list[np.ndarray] = []
+    for dom_id in local_domains:
+        idx = np.asarray(get_host(overlapping.indices[dom_id]), dtype=np.int64)
+        if idx.size == 0:
+            trees.append(np.zeros((0, 3), dtype=np.int64))
+            perms.append(np.zeros((0,), dtype=np.int64))
+            continue
+        sub_atoms = np.unique(atom_of_orb[idx])
+        sub_opa = orbitals_per_atom[sub_atoms]
+        if int(sub_opa.sum()) != int(idx.size):
+            raise ValueError(
+                f"Subdomain {dom_id} orbital set ({idx.size}) is not aligned to whole "
+                f"atoms ({int(sub_opa.sum())}); cannot use atom-level geometric ND."
+            )
+        sub_coords = atom_coords[sub_atoms]
+        sub_graph = atom_graph[sub_atoms, :][:, sub_atoms].tocsr()
+        nd = nested_dissection_orbitals(
+            atom_coordinates=sub_coords,
+            orbitals_per_atom=sub_opa,
+            max_depth=None,
+            graph=sub_graph,
+            max_leaf_orbitals=leaf_size,
+            complete_depth=None,
+        )
+        trees.append(
+            np.ascontiguousarray(
+                [(b.orb_start, b.orb_stop, b.parent) for b in nd.blocks],
+                dtype=np.int64,
+            )
+        )
+        # overlapping.indices[dom_id] orders core orbitals before overlap orbitals,
+        # whereas sub_atoms = np.unique(...) is sorted by global atom/orbital ID.
+        # Compose with argsort(idx) so perm[new_pos] indexes into a_k's local order.
+        sort_to_local = np.argsort(idx, kind="stable")
+        perms.append(
+            np.ascontiguousarray(sort_to_local[nd.orbital_perm], dtype=np.int64)
+        )
+    return trees, perms
 
 
 def run_benchmark(
@@ -87,6 +149,7 @@ def run_benchmark(
     partition_balance: str = "uniform",
     domain_owner_balance: str = "contiguous",
     grumps_options: dict[str, Any] | None = None,
+    grumps_nd_leaf_size: int = 1024,
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     csv_path: Path | None = None,
     append: bool = False,
@@ -316,6 +379,39 @@ def run_benchmark(
     energy_list = [float(e) for e in energies]
     warmed_up = not warmup
 
+    # Determine whether GRUMPS should use per-subdomain geometric nested dissection.
+    effective_grumps_options = (
+        dict(grumps_options) if grumps_options is not None else None
+    )
+    grumps_reord_opt = (
+        str(effective_grumps_options.get("ReorderingMethod", "")).lower()
+        if effective_grumps_options is not None
+        else ""
+    )
+    use_grumps_geometric = subdomain_solver.strip().lower() == "grumps" and (
+        grumps_reord_opt in ("", "geometric")
+    )
+    grumps_atom_graph = None
+    grumps_opa = None
+    grumps_atom_of_orb = None
+    if use_grumps_geometric:
+        t_graph0 = time.perf_counter()
+        grumps_opa = np.diff(
+            np.asarray(get_host(system.device.orbital_offsets), dtype=np.int64)
+        )
+        grumps_atom_of_orb = np.repeat(
+            np.arange(grumps_opa.size, dtype=np.int64), grumps_opa
+        )
+        grumps_atom_graph = atom_graph_from_dcsx(
+            [system.qtbm.bare_system_matrix], grumps_opa
+        )
+        t_graph = max_time_across_ranks(time.perf_counter() - t_graph0, subcomm)
+        if comm.rank == 0:
+            print(
+                f"Built atom graph for GRUMPS subdomain geometric ND in {t_graph:.2f}s",
+                flush=True,
+            )
+
     # Keep one SchwarzPreconditioner alive per (partition, cap_strength) across energies
     # so symbolic analysis is reused while bounding GPU memory footprint.
     for (
@@ -325,6 +421,28 @@ def run_benchmark(
         overlapping,
         redistributor,
     ) in partition_configs:
+        grumps_trees = None
+        grumps_perms = None
+        if use_grumps_geometric:
+            assert grumps_opa is not None and grumps_atom_of_orb is not None
+            t_nd0 = time.perf_counter()
+            grumps_trees, grumps_perms = _build_grumps_subdomain_nd(
+                system,
+                overlapping,
+                redistributor,
+                atom_graph=grumps_atom_graph,
+                orbitals_per_atom=grumps_opa,
+                atom_of_orb=grumps_atom_of_orb,
+                leaf_size=grumps_nd_leaf_size,
+            )
+            t_nd = max_time_across_ranks(time.perf_counter() - t_nd0, subcomm)
+            if comm.rank == 0:
+                print(
+                    f"Computed per-subdomain GRUMPS geometric ND (leaf={grumps_nd_leaf_size}) "
+                    f"for splits={partitions} ov={overlap} in {t_nd:.2f}s",
+                    flush=True,
+                )
+
         for cap_strength in cap_strengths:
             cap_val = float(cap_strength)
             precond_is_complex, precond_dtype, subdomain_solver_factory = (
@@ -335,7 +453,9 @@ def run_benchmark(
                     solver_factory=solver_factory,
                     subdomain_solver=subdomain_solver,
                     subdomain_precision=subdomain_precision,
-                    grumps_options=grumps_options,
+                    grumps_options=effective_grumps_options,
+                    grumps_partition_trees=grumps_trees,
+                    grumps_partition_perms=grumps_perms,
                 )
             )
 
@@ -832,7 +952,7 @@ def run_benchmark(
                                         f"splits={partitions} ov={overlap} cap={cap_val} "
                                         f"chunk={chunk_size} | "
                                         f"A={xp.dtype(a_mat.dtype)} M={xp.dtype(precond_dtype)} "
-                                        f"sub={precond_mem['solver_dtype']}/{precond_mem['solver_view']}{fill_str} "
+                                        f"sub={subdomain_solver}/{precond_mem['solver_dtype']}/{precond_mem['solver_view']}{fill_str} "
                                         f"rhs_cols={res.rhs_cols} converged={res.converged} "
                                         f"chunk_iters={res.chunk_iters} "
                                         f"max_iters={res.max_iters} "
@@ -1125,6 +1245,7 @@ def _parse_args() -> argparse.Namespace:
         "--grumps-reordering",
         type=str,
         choices=(
+            "geometric",
             "amd",
             "md",
             "metis",
@@ -1136,7 +1257,13 @@ def _parse_args() -> argparse.Namespace:
             "partition_tree",
         ),
         default=None,
-        help="Override GRUMPS ReorderingMethod (default: amd).",
+        help="Override GRUMPS ReorderingMethod (default: geometric per-subdomain ND).",
+    )
+    parser.add_argument(
+        "--grumps-nd-leaf-size",
+        type=int,
+        default=1024,
+        help="Target maximum leaf orbitals for GRUMPS per-subdomain geometric ND (default: 1024).",
     )
     parser.add_argument(
         "--grumps-precision",
@@ -1223,6 +1350,7 @@ if __name__ == "__main__":
             partition_balance=args.partition_balance,
             domain_owner_balance=args.domain_owner_balance,
             grumps_options=grumps_options,
+            grumps_nd_leaf_size=args.grumps_nd_leaf_size,
             output_dir=args.output_dir,
             csv_path=args.csv_path,
             append=args.append or (args.csv_path is not None and idx > 0),

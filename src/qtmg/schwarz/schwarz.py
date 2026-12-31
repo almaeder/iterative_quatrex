@@ -591,7 +591,15 @@ class SchwarzPreconditioner(sparse.linalg.LinearOperator):
             woodbury_total_bytes += int(wb_info["total_woodbury_bytes"])
 
             base_info = wb_info["base_solver_info"]
-            view_mult = 2 if solver.matrix_view in ("upper", "lower") else 1
+            is_sym_prop = solver.matrix_property in (
+                "symmetric_indefinite",
+                "symmetric_positive_definite",
+                "hermitian_indefinite",
+                "hermitian_positive_definite",
+            )
+            view_mult = (
+                2 if (solver.matrix_view in ("upper", "lower") or is_sym_prop) else 1
+            )
             solver_is_cplx = bool(
                 xp.issubdtype(solver.matrix_dtype, xp.complexfloating)
             )

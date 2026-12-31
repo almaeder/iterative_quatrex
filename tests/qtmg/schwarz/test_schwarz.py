@@ -696,3 +696,39 @@ def test_schwarz_fp32_preconditioner_with_fp64_gmres(mode):
         assert x.dtype == xp.complex128
         rel_res = float(xp.linalg.norm(a @ x - b) / xp.linalg.norm(b))
         assert rel_res < 1e-6
+
+
+def test_schwarz_grumps_subdomain_solver():
+    """SchwarzPreconditioner with GRUMPS complex symmetric LDL^T converges in GMRES."""
+    if xp.__name__ != "cupy":
+        pytest.skip("GRUMPS Schwarz test requires CuPy GPU backend.")
+
+    from qtmg.gmres.gmres import gmres
+    from qttools.wave_function_solver.grumps import Grumps, grumps_available
+
+    if not grumps_available:
+        pytest.skip("GRUMPS shim library is not available.")
+
+    _, _, a, op = _chain_system(n=24, partitions=(4, 1, 1), overlap_hops=2)
+    rng = np.random.default_rng(88)
+    b = xp.asarray(rng.standard_normal((24, 3)) + 1j * rng.standard_normal((24, 3)))
+
+    with SchwarzPreconditioner(
+        op,
+        lambda: Grumps(
+            matrix_dtype=xp.complex128,
+            matrix_property="symmetric_indefinite",
+            matrix_view="full",
+        ),
+        cap_strength=0.5,
+        mode="ras",
+        dtype=xp.complex128,
+    ) as precond:
+        precond.preprocess(a)
+        mem_info = precond.get_memory_info()
+        assert mem_info["solver_dtype"] == "complex128"
+        assert mem_info["solver_view"] == "full"
+        x, info = gmres(a, b, M=precond, rtol=1e-6, restart=30, maxiter=5)
+        assert info == 0
+        rel_res = float(xp.linalg.norm(a @ x - b) / xp.linalg.norm(b))
+        assert rel_res < 1e-6
